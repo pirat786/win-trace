@@ -706,6 +706,7 @@ unsafe extern "system" fn event_record_callback(record: *mut EVENT_RECORD) {
                 ctx.qpc_freq,
                 data,
                 &ctx.tid_to_pid,
+                &ctx.file_names,
             ) {
                 ctx.emit(ev);
             }
@@ -808,7 +809,7 @@ unsafe extern "system" fn dns_record_callback(record: *mut EVENT_RECORD) {
                 }
                 _ => {}
             }
-        } else if provider == GUID_TASK_SCHEDULER && (event_id == 100 || event_id == 200) {
+        } else if provider == GUID_TASK_SCHEDULER && event_id == 200 {
             ctx.raw_events.fetch_add(1, Ordering::Relaxed);
             if let Some(task_name) = tdh_get_string(rec, "TaskName") {
                 if !task_name.is_empty() {
@@ -851,6 +852,10 @@ fn handle_file_io_event(
                 data,
                 &ctx.file_names,
             ) {
+                if opcode == 64 && !pending.path_hint.is_empty() {
+                    ctx.file_names
+                        .insert(pending.file_object, pending.path_hint.clone());
+                }
                 pending.pid = ctx.resolve_pid(header_pid, ttid);
                 ctx.pending_file_io.insert(irp, pending);
             }
@@ -868,7 +873,8 @@ fn handle_file_io_event(
                         pending.path_hint
                     } else {
                         ctx.file_names
-                            .get(&pending.file_object)
+                            .get(&pending.file_key)
+                            .or_else(|| ctx.file_names.get(&pending.file_object))
                             .cloned()
                             .unwrap_or_default()
                     };

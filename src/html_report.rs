@@ -16,6 +16,7 @@ pub fn build_html_report(
     hours: u32,
     launches: &[LaunchSummary],
     top: &[HourlyProcessStat],
+    top_reg: &[HourlyProcessStat],
     drivers: &[DriverLatencyStat],
     tasks: &[ScheduledTaskStat],
     health: &[SystemHealthSample],
@@ -30,7 +31,7 @@ pub fn build_html_report(
         .max()
         .unwrap_or(1)
         .max(1);
-    let max_reg = top
+    let max_reg = top_reg
         .iter()
         .map(|r| r.reg_ops)
         .max()
@@ -101,11 +102,9 @@ pub fn build_html_report(
     ));
     html.push_str("</div>");
 
-    let mut reg_sorted = top.to_vec();
-    reg_sorted.sort_by(|a, b| b.reg_ops.cmp(&a.reg_ops));
     html.push_str("<div class=\"card\"><h2>Топ-8 по операциям реестра</h2>");
     html.push_str(&render_bar_svg(
-        &reg_sorted
+        &top_reg
             .iter()
             .take(8)
             .map(|r| {
@@ -358,7 +357,7 @@ mod tests {
             top_files: r"C:\test.log (5)".to_string(),
             top_reg_keys: r"HKLM\...\Run (9)".to_string(),
         }];
-        let html = build_html_report(&overview, 24, &[], &top, &[], &[], &[], &[], &[]);
+        let html = build_html_report(&overview, 24, &[], &top, &top, &[], &[], &[], &[], &[]);
         assert!(html.contains("<!DOCTYPE html>"));
         assert!(html.contains("app&lt;test&gt;.exe"));
         assert!(html.contains("12.5%"));

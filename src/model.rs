@@ -66,6 +66,7 @@ pub enum RawKernelEvent {
         is_write: bool,
         bytes: u64,
         disk_number: u32,
+        path: String,
     },
     Registry {
         ts_us: i64,

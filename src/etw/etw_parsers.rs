@@ -11,6 +11,7 @@ pub(super) struct PendingFileIo {
     pub pid: u32,
     pub op: FileIoOp,
     pub file_object: u64,
+    pub file_key: u64,
     pub bytes: u64,
     pub path_hint: String,
 }
@@ -151,6 +152,7 @@ pub(super) fn parse_disk_io_event(
     qpc_freq: i64,
     data: &[u8],
     tid_to_pid: &HashMap<u32, u32>,
+    file_names: &HashMap<u64, String>,
 ) -> Option<RawKernelEvent> {
     if opcode != 10 && opcode != 11 {
         return None;
@@ -161,11 +163,12 @@ pub(super) fn parse_disk_io_event(
     let bytes = read_u32(data, &mut cur)? as u64;
     let _reserved = read_u32(data, &mut cur)?;
     let _byte_offset = read_u64(data, &mut cur)?;
-    let _file_object = read_ptr_as_u64(data, &mut cur, ptr_size)?;
+    let file_object = read_ptr_as_u64(data, &mut cur, ptr_size)?;
     let _irp = read_ptr_as_u64(data, &mut cur, ptr_size)?;
     let resp_ticks = read_u64(data, &mut cur)?;
     let issuing_tid = read_u32(data, &mut cur).unwrap_or(header_tid);
     let pid = resolve_pid_from_map(header_pid, issuing_tid, tid_to_pid);
+    let path = file_names.get(&file_object).cloned().unwrap_or_default();
 
     let dur_us = if qpc_freq > 0 {
         ((resp_ticks as u128) * 1_000_000 / (qpc_freq as u128)) as u64
@@ -180,6 +183,7 @@ pub(super) fn parse_disk_io_event(
         is_write: opcode == 11,
         bytes,
         disk_number,
+        path,
     })
 }
 
@@ -220,6 +224,7 @@ pub(super) fn parse_file_io_init_event(
                     pid: header_pid,
                     op: FileIoOp::Create,
                     file_object,
+                    file_key: 0,
                     bytes: 0,
                     path_hint: open_path,
                 },
@@ -231,7 +236,7 @@ pub(super) fn parse_file_io_init_event(
             let _offset = read_u64(data, &mut cur)?;
             let irp = read_ptr_as_u64(data, &mut cur, ptr_size)?;
             let file_object = read_ptr_as_u64(data, &mut cur, ptr_size)?;
-            let _file_key = read_ptr_as_u64(data, &mut cur, ptr_size)?;
+            let file_key = read_ptr_as_u64(data, &mut cur, ptr_size)?;
             let ttid = read_u32(data, &mut cur)?;
             let io_size = read_u32(data, &mut cur).unwrap_or(0) as u64;
             let op = if opcode == 68 {
@@ -239,6 +244,11 @@ pub(super) fn parse_file_io_init_event(
             } else {
                 FileIoOp::Read
             };
+            let path_hint = file_names
+                .get(&file_key)
+                .or_else(|| file_names.get(&file_object))
+                .cloned()
+                .unwrap_or_default();
             Some((
                 irp,
                 PendingFileIo {
@@ -246,8 +256,9 @@ pub(super) fn parse_file_io_init_event(
                     pid: header_pid,
                     op,
                     file_object,
+                    file_key,
                     bytes: io_size,
-                    path_hint: file_names.get(&file_object).cloned().unwrap_or_default(),
+                    path_hint,
                 },
                 ttid,
             ))
@@ -269,6 +280,7 @@ pub(super) fn parse_file_io_init_event(
                     pid: header_pid,
                     op,
                     file_object,
+                    file_key: 0,
                     bytes: 0,
                     path_hint: file_names.get(&file_object).cloned().unwrap_or_default(),
                 },
@@ -632,20 +644,34 @@ mod tests {
         disk.extend_from_slice(&9001u32.to_le_bytes()); // IssuingThreadId
 
         // Header PID is 0xFFFFFFFF (DPC context) -> must resolve via IssuingThreadId 9001 -> 777.
-        match parse_disk_io_event(1000, 11, u32::MAX, 0, 8, 10_000_000, &disk, &tid_to_pid)
-            .unwrap()
+        let mut file_names = HashMap::new();
+        file_names.insert(0x111u64, r"C:\Windows\System32\ntoskrnl.exe".to_string());
+        match parse_disk_io_event(
+            1000,
+            11,
+            u32::MAX,
+            0,
+            8,
+            10_000_000,
+            &disk,
+            &tid_to_pid,
+            &file_names,
+        )
+        .unwrap()
         {
             RawKernelEvent::DiskIo {
                 dur_us,
                 pid,
                 is_write,
                 bytes,
+                path,
                 ..
             } => {
                 assert_eq!(dur_us, 50_000);
                 assert_eq!(pid, 777);
                 assert!(is_write);
                 assert_eq!(bytes, 16_384);
+                assert_eq!(path, r"C:\Windows\System32\ntoskrnl.exe");
             }
             _ => panic!("expected DiskIo"),
         }

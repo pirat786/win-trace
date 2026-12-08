@@ -250,13 +250,14 @@ fn export_html_prompt(db_path: &Path) -> Result<()> {
     let overview = db.db_overview(since_ms)?;
     let launches = db.query_slowest_launches(since_ms, 25)?;
     let top = db.query_top_processes(since_hour, TopSort::IoWait, 30)?;
+    let top_reg = db.query_top_processes(since_hour, TopSort::RegOps, 10)?;
     let drivers = db.query_top_drivers(since_hour, 20)?;
     let tasks = db.query_scheduled_tasks(since_hour, 20)?;
     let health = db.query_system_health(since_ms, 2_000)?;
     let events = db.query_system_events(since_ms, 30)?;
     let advice = advisor::analyze(&db, hours)?;
     let html = html_report::build_html_report(
-        &overview, hours, &launches, &top, &drivers, &tasks, &health, &events, &advice,
+        &overview, hours, &launches, &top, &top_reg, &drivers, &tasks, &health, &events, &advice,
     );
     fs::write(&out_path, html).with_context(|| format!("не удалось записать {out_path}"))?;
     println!("HTML-отчёт сохранён: {out_path}");

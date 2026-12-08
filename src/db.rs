@@ -726,6 +726,15 @@ impl TraceDb {
                 MAX(last_run_ms) AS latest_ms
              FROM scheduled_tasks
              WHERE bucket_hour >= ?1
+               AND (
+                 action_name != ''
+                 OR NOT EXISTS (
+                   SELECT 1 FROM scheduled_tasks s2
+                   WHERE s2.bucket_hour >= ?1
+                     AND s2.task_name = scheduled_tasks.task_name
+                     AND s2.action_name != ''
+                 )
+               )
              GROUP BY task_name, action_name
              ORDER BY total_runs DESC, latest_ms DESC
              LIMIT ?2",
@@ -1346,13 +1355,22 @@ mod tests {
             max_us: 3500,
             total_us: 5000,
         }];
-        let tasks = vec![ScheduledTaskStat {
-            bucket_hour: 100,
-            task_name: r"\Demo\Heartbeat".to_string(),
-            action_name: "pwsh.exe".to_string(),
-            run_count: 3,
-            last_run_ms: 15_000,
-        }];
+        let tasks = vec![
+            ScheduledTaskStat {
+                bucket_hour: 100,
+                task_name: r"\Demo\Heartbeat".to_string(),
+                action_name: "pwsh.exe".to_string(),
+                run_count: 3,
+                last_run_ms: 15_000,
+            },
+            ScheduledTaskStat {
+                bucket_hour: 100,
+                task_name: r"\Demo\Heartbeat".to_string(),
+                action_name: String::new(),
+                run_count: 3,
+                last_run_ms: 15_000,
+            },
+        ];
         let health = vec![SystemHealthSample {
             ts_ms: 12_000,
             cpu_perf_pct_x10: 980,

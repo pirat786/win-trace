@@ -496,16 +496,22 @@ impl Aggregator {
                 is_write,
                 bytes,
                 disk_number,
+                path,
             } => {
                 let proc_name = self.resolve_proc_name(pid);
                 let kind_label = if is_write { "write" } else { "read" };
+                let ring_name = if path.is_empty() {
+                    format!("disk{disk_number}:{kind_label}")
+                } else {
+                    format!("disk{disk_number}:{kind_label}:{}", compact_file_path(&path))
+                };
 
                 self.push_ring(CompactEvent {
                     ts_us,
                     dur_us,
                     pid,
                     cat: "disk_io".to_string(),
-                    name: format!("disk{disk_number}:{kind_label}"),
+                    name: ring_name,
                     bytes,
                 });
 
@@ -517,6 +523,17 @@ impl Aggregator {
                     entry.write_bytes += bytes;
                 } else {
                     entry.read_bytes += bytes;
+                }
+                if !path.is_empty() {
+                    let bucket_hour = ts_us / 3_600_000_000;
+                    let key_name = compact_file_path(&path);
+                    let map = self
+                        .hourly_top_files
+                        .entry((bucket_hour, proc_name.clone()))
+                        .or_default();
+                    if map.contains_key(&key_name) || map.len() < 64 {
+                        *map.entry(key_name).or_insert(0) += 1;
+                    }
                 }
 
                 let window_us = (self.config.startup_window_ms as i64) * 1_000;
@@ -531,6 +548,9 @@ impl Aggregator {
                         } else {
                             active.io_read_bytes += bytes;
                         }
+                        if !path.is_empty() {
+                            active.record_file_hit(&path);
+                        }
                         if ts_us > active.last_startup_activity_us {
                             active.last_startup_activity_us = ts_us;
                         }
@@ -538,6 +558,11 @@ impl Aggregator {
                 }
 
                 if dur_us >= self.config.slow_io_ms * 1_000 {
+                    let path_hint = if path.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({path})")
+                    };
                     self.maybe_capture_spike(
                         ts_us / 1_000,
                         "slow_disk_io",
@@ -545,7 +570,7 @@ impl Aggregator {
                         &proc_name,
                         dur_ms,
                         format!(
-                            "{proc_name} disk{disk_number} {kind_label} took {dur_ms} ms ({bytes} B)"
+                            "{proc_name} disk{disk_number} {kind_label} took {dur_ms} ms ({bytes} B){path_hint}"
                         ),
                     );
                 }
@@ -1283,6 +1308,7 @@ mod tests {
             is_write: false,
             bytes: 4096,
             disk_number: 0,
+            path: String::new(),
         });
         agg.ingest(RawKernelEvent::DiskIo {
             ts_us: t0 + 5_000_000,
@@ -1291,6 +1317,7 @@ mod tests {
             is_write: false,
             bytes: 4096,
             disk_number: 0,
+            path: String::new(),
         });
         agg.ingest(RawKernelEvent::DiskIo {
             ts_us: t0 + 40_000_000,
@@ -1299,6 +1326,7 @@ mod tests {
             is_write: true,
             bytes: 8192,
             disk_number: 0,
+            path: String::new(),
         });
 
         assert_eq!(agg.ring_len(), 1);
@@ -1348,6 +1376,7 @@ mod tests {
             is_write: false,
             bytes: 4096,
             disk_number: 0,
+            path: r"C:\test\a.bin".to_string(),
         });
 
         let batch = agg.drain_ready((t0 / 1_000) + 1_000, true);
@@ -1450,6 +1479,7 @@ mod tests {
             is_write: false,
             bytes: 1024 * 1024,
             disk_number: 0,
+            path: r"C:\Windows\Prefetch\layout.ini".to_string(),
         });
 
         let batch = agg.drain_ready((t0 / 1_000) + 1_000, true);
@@ -1460,6 +1490,7 @@ mod tests {
             .expect("expected upgraded svchost.exe [SysMain] bucket");
         assert_eq!(stat.read_bytes, 1024 * 1024);
         assert_eq!(stat.io_wait_ms, 12);
+        assert!(stat.top_files.contains("Prefetch\\layout.ini (1)"));
     }
 
     #[test]
