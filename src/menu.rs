@@ -8,12 +8,13 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 
 use crate::advisor;
-use crate::aggregator::build_perfetto_json;
 use crate::autostart;
 use crate::db::TraceDb;
 use crate::etw;
 use crate::model::TopSort;
+use crate::perfetto::build_perfetto_json;
 use crate::report;
+use crate::sampler;
 use crate::{cmd_daemon, cmd_trace};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -34,6 +35,10 @@ pub fn run_interactive_menu(db_path: &Path) -> Result<()> {
         println!("====================================================");
         println!("База данных : {}", db_path.display());
         println!("Статус      : Администратор (ETW доступен)");
+        println!(
+            "Питание     : {}",
+            sampler::read_power_summary().unwrap_or_else(|| "н/д".to_string())
+        );
         println!();
         println!("  1) Сбор логов на 1 час (в этом окне)");
         println!("  2) Сбор логов до остановки (Ctrl+C)");
@@ -55,12 +60,12 @@ pub fn run_interactive_menu(db_path: &Path) -> Result<()> {
                 return Ok(());
             }
             "1" => {
-                if let Err(err) = cmd_daemon(db_path, 10, 500, 100, 14, None, Some(3600)) {
+                if let Err(err) = cmd_daemon(db_path, 10, 500, 100, 14, 20, None, Some(3600)) {
                     eprintln!("Ошибка сбора: {err:#}");
                 }
             }
             "2" => {
-                if let Err(err) = cmd_daemon(db_path, 10, 500, 100, 14, None, None) {
+                if let Err(err) = cmd_daemon(db_path, 10, 500, 100, 14, 20, None, None) {
                     eprintln!("Ошибка сбора: {err:#}");
                 }
             }
@@ -161,7 +166,9 @@ fn show_report_24h(db_path: &Path) -> Result<()> {
     let launches = db.query_slowest_launches(since_ms, 15)?;
     let top = db.query_top_processes(since_hour, TopSort::IoWait, 15)?;
     let spikes = db.query_spikes(since_ms, 15)?;
-    report::print_report(&overview, hours, &launches, &top, &spikes);
+    let drivers = db.query_top_drivers(since_hour, 10)?;
+    let tasks = db.query_scheduled_tasks(since_hour, 10)?;
+    report::print_report(&overview, hours, &launches, &top, &spikes, &drivers, &tasks);
     Ok(())
 }
 
@@ -174,7 +181,7 @@ fn show_advice_24h(db_path: &Path) -> Result<()> {
 
 fn show_top_menu(db_path: &Path) -> Result<()> {
     println!(
-        "Сортировка: 1=I/O wait, 2=Диск, 3=Реестр, 4=Сеть, 5=CPU, 6=RAM, 7=Хендлы, 8=PageFaults, 9=DNS"
+        "Сортировка: 1=I/O wait, 2=Диск, 3=Реестр, 4=Сеть, 5=CPU, 6=RAM, 7=Хендлы, 8=PageFaults, 9=DNS, 10=GPU, 11=VRAM"
     );
     let sort_raw = prompt_line("Выберите сортировку [1]: ")?;
     let sort = match sort_raw.as_str() {
@@ -187,6 +194,8 @@ fn show_top_menu(db_path: &Path) -> Result<()> {
         "7" => TopSort::Handles,
         "8" => TopSort::HardFaults,
         "9" => TopSort::Dns,
+        "10" => TopSort::Gpu,
+        "11" => TopSort::Vram,
         _ => {
             println!("Использую сортировку по умолчанию (I/O wait).");
             TopSort::IoWait

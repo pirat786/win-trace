@@ -1,7 +1,8 @@
 use chrono::{DateTime, Local, TimeZone};
 
 use crate::model::{
-    DbOverview, HourlyProcessStat, LaunchSummary, ProcessDiffRow, SpikeSnapshot,
+    DbOverview, DriverLatencyStat, HourlyProcessStat, LaunchSummary, ProcessDiffRow,
+    ScheduledTaskStat, SpikeSnapshot,
 };
 
 /// Formats a byte count into human-readable IEC-like units.
@@ -55,6 +56,8 @@ pub fn print_report(
     launches: &[LaunchSummary],
     top: &[HourlyProcessStat],
     spikes: &[SpikeSnapshot],
+    drivers: &[DriverLatencyStat],
+    tasks: &[ScheduledTaskStat],
 ) {
     println!("=== win-trace report (last {hours}h) ===");
     println!(
@@ -99,6 +102,14 @@ pub fn print_report(
     print_top(top, hours);
     println!();
     print_spikes(spikes);
+    if !drivers.is_empty() {
+        println!();
+        print_drivers(drivers, hours);
+    }
+    if !tasks.is_empty() {
+        println!();
+        print_tasks(tasks, hours);
+    }
 }
 
 /// Prints the top processes aggregated from `hourly_stats`.
@@ -109,8 +120,21 @@ pub fn print_top(rows: &[HourlyProcessStat], hours: u32) {
         return;
     }
     println!(
-        "{:<19} {:>6} {:>8} {:>8} {:>8} {:>7} {:>7} {:>7} {:>6} {:>8} {:>5} {:>4}",
-        "Process", "Launch", "Read", "Write", "I/O Wait", "CPU", "PeakRAM", "RegOps", "Net", "DNS", "Fault", "Fail"
+        "{:<26} {:>6} {:>8} {:>8} {:>8} {:>7} {:>7} {:>6} {:>7} {:>7} {:>6} {:>5} {:>5} {:>4}",
+        "Process",
+        "Launch",
+        "Read",
+        "Write",
+        "I/O Wait",
+        "CPU",
+        "PeakRAM",
+        "GPU%",
+        "VRAM",
+        "RegOps",
+        "Net",
+        "DNS",
+        "Fault",
+        "Fail"
     );
     for r in rows {
         let ram_str = if r.peak_ram_bytes > 0 {
@@ -123,20 +147,69 @@ pub fn print_top(rows: &[HourlyProcessStat], hours: u32) {
         } else {
             "-".to_string()
         };
+        let gpu_str = if r.peak_gpu_pct_x10 > 0 {
+            format!("{:.1}%", r.peak_gpu_pct_x10 as f64 / 10.0)
+        } else {
+            "-".to_string()
+        };
+        let vram_str = if r.peak_vram_bytes > 0 {
+            format_bytes(r.peak_vram_bytes)
+        } else {
+            "-".to_string()
+        };
         println!(
-            "{:<19} {:>6} {:>8} {:>8} {:>8} {:>7} {:>7} {:>7} {:>6} {:>8} {:>5} {:>4}",
-            truncate(&r.process_name, 19),
+            "{:<26} {:>6} {:>8} {:>8} {:>8} {:>7} {:>7} {:>6} {:>7} {:>7} {:>6} {:>5} {:>5} {:>4}",
+            truncate(&r.process_name, 26),
             r.launch_count,
             format_bytes(r.read_bytes),
             format_bytes(r.write_bytes),
             format_ms(r.io_wait_ms),
             cpu_str,
             ram_str,
+            gpu_str,
+            vram_str,
             r.reg_ops,
             format_bytes(r.net_bytes),
             r.dns_queries,
             r.hard_faults,
             r.crash_count
+        );
+    }
+}
+
+/// Prints top kernel drivers by DPC/ISR latency spikes (>= 500 us).
+pub fn print_drivers(drivers: &[DriverLatencyStat], hours: u32) {
+    println!("--- Kernel Driver Latency Spikes >= 0.5 ms (last {hours}h) ---");
+    println!(
+        "{:<24} {:<5} {:>8} {:>10} {:>11}",
+        "Driver", "Kind", "Spikes", "MaxLat", "TotalLat"
+    );
+    for d in drivers {
+        println!(
+            "{:<24} {:<5} {:>8} {:>9.2}ms {:>10.1}ms",
+            truncate(&d.driver_name, 24),
+            truncate(&d.kind, 5),
+            d.spike_count,
+            d.max_us as f64 / 1000.0,
+            d.total_us as f64 / 1000.0
+        );
+    }
+}
+
+/// Prints frequent Windows Task Scheduler activations in the reporting window.
+pub fn print_tasks(tasks: &[ScheduledTaskStat], hours: u32) {
+    println!("--- Scheduled Task Runs (last {hours}h) ---");
+    println!(
+        "{:<38} {:<26} {:>6} {:<14}",
+        "Task", "Action", "Runs", "Last Run"
+    );
+    for t in tasks {
+        println!(
+            "{:<38} {:<26} {:>6} {:<14}",
+            truncate(&t.task_name, 38),
+            truncate(&t.action_name, 26),
+            t.run_count,
+            format_ts_ms(t.last_run_ms)
         );
     }
 }
@@ -203,11 +276,16 @@ pub fn print_single_launch(l: &LaunchSummary) {
         .map(|dt| dt.format("%Y-%m-%d %H:%M:%S%.3f").to_string())
         .unwrap_or_else(|| l.started_at_ms.to_string());
 
+    let parent_desc = if l.parent_name.is_empty() {
+        format!("parent {}", l.parent_pid)
+    } else {
+        format!("parent {} ({})", l.parent_name, l.parent_pid)
+    };
+
     println!(
-        "{} (PID {}, parent {}) started at {} — startup burst: {}",
+        "{} (PID {}, {parent_desc}) started at {} — startup burst: {}",
         l.process_name,
         l.pid,
-        l.parent_pid,
         ts,
         format_ms(l.startup_window_ms)
     );

@@ -5,6 +5,7 @@ mod db;
 mod etw;
 mod menu;
 mod model;
+mod perfetto;
 mod report;
 mod sampler;
 
@@ -21,10 +22,11 @@ use chrono::Utc;
 use clap::{Parser, Subcommand, ValueEnum};
 use crossbeam_channel::{bounded, RecvTimeoutError};
 
-use crate::aggregator::{basename, build_perfetto_json, Aggregator, AggregatorConfig};
+use crate::aggregator::{basename, Aggregator, AggregatorConfig};
 use crate::db::{default_db_path, TraceDb};
 use crate::etw::{is_elevated, EtwSession};
 use crate::model::{RawKernelEvent, TopSort};
+use crate::perfetto::build_perfetto_json;
 use crate::sampler::ProcessSampler;
 
 static STOP_FLAG: OnceLock<Arc<AtomicBool>> = OnceLock::new();
@@ -77,6 +79,9 @@ enum Commands {
         /// Delete stored rows older than N days at startup
         #[arg(long, default_value_t = 14)]
         retention_days: u32,
+        /// Maximum SQLite database size in GB (oldest rows pruned when exceeded; 0 = unlimited)
+        #[arg(long, default_value_t = 20)]
+        max_db_gb: u64,
         /// Optional tag attached to captured launches
         #[arg(long)]
         tag: Option<String>,
@@ -174,6 +179,8 @@ enum SortArg {
     Handles,
     HardFaults,
     Dns,
+    Gpu,
+    Vram,
 }
 
 impl From<SortArg> for TopSort {
@@ -190,6 +197,8 @@ impl From<SortArg> for TopSort {
             SortArg::Handles => TopSort::Handles,
             SortArg::HardFaults => TopSort::HardFaults,
             SortArg::Dns => TopSort::Dns,
+            SortArg::Gpu => TopSort::Gpu,
+            SortArg::Vram => TopSort::Vram,
         }
     }
 }
@@ -215,6 +224,7 @@ fn run() -> Result<()> {
             slow_launch_ms,
             slow_io_ms,
             retention_days,
+            max_db_gb,
             tag,
             duration_sec,
         } => cmd_daemon(
@@ -223,6 +233,7 @@ fn run() -> Result<()> {
             slow_launch_ms,
             slow_io_ms,
             retention_days,
+            max_db_gb,
             tag,
             duration_sec,
         ),
@@ -250,7 +261,9 @@ fn run() -> Result<()> {
             let launches = db.query_slowest_launches(since_ms, limit)?;
             let top = db.query_top_processes(since_hour, TopSort::IoWait, limit)?;
             let spikes = db.query_spikes(since_ms, limit)?;
-            report::print_report(&overview, hours, &launches, &top, &spikes);
+            let drivers = db.query_top_drivers(since_hour, limit)?;
+            let tasks = db.query_scheduled_tasks(since_hour, limit)?;
+            report::print_report(&overview, hours, &launches, &top, &spikes, &drivers, &tasks);
             Ok(())
         }
         Commands::Top { hours, sort, limit } => {
@@ -326,6 +339,7 @@ pub(crate) fn cmd_daemon(
     slow_launch_ms: u64,
     slow_io_ms: u64,
     retention_days: u32,
+    max_db_gb: u64,
     tag: Option<String>,
     duration_sec: Option<u64>,
 ) -> Result<()> {
@@ -335,6 +349,11 @@ pub(crate) fn cmd_daemon(
     let pruned = db.prune_older_than(retention_days)?;
     if pruned > 0 {
         println!("Pruned {pruned} rows older than {retention_days} days.");
+    }
+    let max_db_bytes = max_db_gb.saturating_mul(1_073_741_824);
+    let capped = db.enforce_size_limit(max_db_bytes)?;
+    if capped > 0 {
+        println!("Pruned {capped} oldest rows to enforce {max_db_gb} GB DB cap.");
     }
 
     let stop_flag = shared_stop_flag()?;
@@ -367,8 +386,10 @@ pub(crate) fn cmd_daemon(
     let max_duration = duration_sec.map(Duration::from_secs);
     let flush_interval = Duration::from_secs(flush_sec.max(1));
     let sample_interval = Duration::from_secs(5);
+    let cap_check_interval = Duration::from_secs(60);
     let mut last_flush = Instant::now();
     let mut last_sample = Instant::now() - sample_interval;
+    let mut last_cap_check = Instant::now();
     let mut sampler = ProcessSampler::new();
 
     while !stop_flag.load(Ordering::SeqCst) {
@@ -405,9 +426,20 @@ pub(crate) fn cmd_daemon(
             let now_ms = Utc::now().timestamp_millis();
             let batch = agg.drain_ready(now_ms, false);
             if !batch.is_empty() {
-                db.flush_batch(&batch.launches, &batch.hourly, &batch.spikes)?;
+                db.flush_batch(
+                    &batch.launches,
+                    &batch.hourly,
+                    &batch.spikes,
+                    &batch.drivers,
+                    &batch.tasks,
+                )?;
             }
             last_flush = Instant::now();
+        }
+
+        if last_cap_check.elapsed() >= cap_check_interval {
+            let _ = db.enforce_size_limit(max_db_bytes);
+            last_cap_check = Instant::now();
         }
     }
 
@@ -417,7 +449,13 @@ pub(crate) fn cmd_daemon(
         agg.ingest(ev);
     }
     let final_batch = agg.drain_ready(Utc::now().timestamp_millis(), true);
-    db.flush_batch(&final_batch.launches, &final_batch.hourly, &final_batch.spikes)?;
+    db.flush_batch(
+        &final_batch.launches,
+        &final_batch.hourly,
+        &final_batch.spikes,
+        &final_batch.drivers,
+        &final_batch.tasks,
+    )?;
     println!(
         "Daemon stopped cleanly (raw: {}, parsed: {}, dropped: {}).",
         etw.raw_events(),
@@ -490,7 +528,13 @@ pub(crate) fn cmd_trace(
     }
 
     let batch = agg.drain_ready(Utc::now().timestamp_millis(), true);
-    db.flush_batch(&batch.launches, &batch.hourly, &batch.spikes)?;
+    db.flush_batch(
+        &batch.launches,
+        &batch.hourly,
+        &batch.spikes,
+        &batch.drivers,
+        &batch.tasks,
+    )?;
 
     println!(
         "Captured {} kernel events ({} parsed, {} dropped).",
@@ -561,7 +605,9 @@ fn ingest_filtered(
         | RawKernelEvent::Network { pid, .. }
         | RawKernelEvent::HardPageFault { pid, .. }
         | RawKernelEvent::DnsQuery { pid, .. }
-        | RawKernelEvent::ProcessSample { pid, .. } => watched_pids.contains(pid),
+        | RawKernelEvent::ProcessSample { pid, .. }
+        | RawKernelEvent::PowerWake { pid, .. } => watched_pids.contains(pid),
+        RawKernelEvent::DriverLatency { .. } | RawKernelEvent::ScheduledTask { .. } => false,
     };
 
     if keep {

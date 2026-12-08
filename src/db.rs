@@ -6,8 +6,8 @@ use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::model::{
-    DbOverview, HourlyProcessStat, LaunchSummary, ProcessDiffRow, SpawnStormRow, SpikeSnapshot,
-    TopSort,
+    DbOverview, DriverLatencyStat, HourlyProcessStat, LaunchSummary, ProcessDiffRow,
+    ScheduledTaskStat, SpawnStormRow, SpikeSnapshot, TopSort,
 };
 
 const SCHEMA_SQL: &str = r#"
@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS launches (
     session_tag TEXT,
     pid INTEGER NOT NULL,
     parent_pid INTEGER NOT NULL,
+    parent_name TEXT NOT NULL DEFAULT '',
     process_name TEXT NOT NULL,
     command_line TEXT NOT NULL,
     started_at_ms INTEGER NOT NULL,
@@ -62,12 +63,35 @@ CREATE TABLE IF NOT EXISTS hourly_stats (
     dns_queries INTEGER NOT NULL DEFAULT 0,
     dns_failures INTEGER NOT NULL DEFAULT 0,
     dns_max_ms INTEGER NOT NULL DEFAULT 0,
+    dns_domains TEXT NOT NULL DEFAULT '',
     cpu_ms INTEGER NOT NULL DEFAULT 0,
     peak_ram_bytes INTEGER NOT NULL DEFAULT 0,
     max_handles INTEGER NOT NULL DEFAULT 0,
     max_threads INTEGER NOT NULL DEFAULT 0,
     crash_count INTEGER NOT NULL DEFAULT 0,
+    peak_gpu_pct_x10 INTEGER NOT NULL DEFAULT 0,
+    peak_vram_bytes INTEGER NOT NULL DEFAULT 0,
+    wakeups INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (bucket_hour, process_name)
+);
+
+CREATE TABLE IF NOT EXISTS driver_latency (
+    bucket_hour INTEGER NOT NULL,
+    driver_name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    spike_count INTEGER NOT NULL,
+    max_us INTEGER NOT NULL,
+    total_us INTEGER NOT NULL,
+    PRIMARY KEY (bucket_hour, driver_name, kind)
+);
+
+CREATE TABLE IF NOT EXISTS scheduled_tasks (
+    bucket_hour INTEGER NOT NULL,
+    task_name TEXT NOT NULL,
+    action_name TEXT NOT NULL,
+    run_count INTEGER NOT NULL,
+    last_run_ms INTEGER NOT NULL,
+    PRIMARY KEY (bucket_hour, task_name, action_name)
 );
 
 CREATE TABLE IF NOT EXISTS spikes (
@@ -144,7 +168,8 @@ impl TraceDb {
         )?;
         conn.execute_batch(SCHEMA_SQL)?;
 
-        // Idempotent v1 -> v2 -> v3 column upgrades for pre-existing trace.db files.
+        // Idempotent v1 -> v2 -> v3 -> v4 column upgrades for pre-existing trace.db files.
+        ensure_column(conn, "launches", "parent_name", "TEXT NOT NULL DEFAULT ''")?;
         ensure_column(conn, "launches", "reg_ops", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(conn, "launches", "access_denied", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(conn, "launches", "net_bytes", "INTEGER NOT NULL DEFAULT 0")?;
@@ -165,11 +190,15 @@ impl TraceDb {
         ensure_column(conn, "hourly_stats", "dns_queries", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(conn, "hourly_stats", "dns_failures", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(conn, "hourly_stats", "dns_max_ms", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(conn, "hourly_stats", "dns_domains", "TEXT NOT NULL DEFAULT ''")?;
         ensure_column(conn, "hourly_stats", "cpu_ms", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(conn, "hourly_stats", "peak_ram_bytes", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(conn, "hourly_stats", "max_handles", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(conn, "hourly_stats", "max_threads", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(conn, "hourly_stats", "crash_count", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(conn, "hourly_stats", "peak_gpu_pct_x10", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(conn, "hourly_stats", "peak_vram_bytes", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(conn, "hourly_stats", "wakeups", "INTEGER NOT NULL DEFAULT 0")?;
 
         Ok(())
     }
@@ -178,14 +207,21 @@ impl TraceDb {
         &self.path
     }
 
-    /// Writes a batch of launches, hourly rollups, and spike snapshots in a single transaction.
+    /// Writes a batch of launches, hourly rollups, spike snapshots, driver latency, and task stats in a single transaction.
     pub fn flush_batch(
         &mut self,
         launches: &[LaunchSummary],
         hourly: &[HourlyProcessStat],
         spikes: &[SpikeSnapshot],
+        drivers: &[DriverLatencyStat],
+        tasks: &[ScheduledTaskStat],
     ) -> Result<()> {
-        if launches.is_empty() && hourly.is_empty() && spikes.is_empty() {
+        if launches.is_empty()
+            && hourly.is_empty()
+            && spikes.is_empty()
+            && drivers.is_empty()
+            && tasks.is_empty()
+        {
             return Ok(());
         }
 
@@ -194,16 +230,16 @@ impl TraceDb {
         if !launches.is_empty() {
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO launches (
-                    session_tag, pid, parent_pid, process_name, command_line,
+                    session_tag, pid, parent_pid, parent_name, process_name, command_line,
                     started_at_ms, startup_window_ms, dll_count, slowest_dll,
                     slowest_dll_gap_ms, io_read_bytes, io_write_bytes, io_ops,
                     total_io_wait_ms, exit_at_ms, reg_ops, access_denied,
                     net_bytes, net_hosts, top_files, top_reg_keys, child_procs,
                     exit_status, hard_faults, dns_queries, dns_max_ms, dns_domains
                 ) VALUES (
-                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
-                    ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22,
-                    ?23, ?24, ?25, ?26, ?27
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                    ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23,
+                    ?24, ?25, ?26, ?27, ?28
                 )",
             )?;
             for item in launches {
@@ -211,6 +247,7 @@ impl TraceDb {
                     item.session_tag,
                     item.pid as i64,
                     item.parent_pid as i64,
+                    item.parent_name,
                     item.process_name,
                     item.command_line,
                     item.started_at_ms,
@@ -245,9 +282,10 @@ impl TraceDb {
                     bucket_hour, process_name, launch_count, read_bytes,
                     write_bytes, io_ops, io_wait_ms, dll_loads,
                     reg_ops, net_bytes, access_denied, hard_faults,
-                    dns_queries, dns_failures, dns_max_ms, cpu_ms,
-                    peak_ram_bytes, max_handles, max_threads, crash_count
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+                    dns_queries, dns_failures, dns_max_ms, dns_domains, cpu_ms,
+                    peak_ram_bytes, max_handles, max_threads, crash_count,
+                    peak_gpu_pct_x10, peak_vram_bytes, wakeups
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
                 ON CONFLICT(bucket_hour, process_name) DO UPDATE SET
                     launch_count = hourly_stats.launch_count + excluded.launch_count,
                     read_bytes = hourly_stats.read_bytes + excluded.read_bytes,
@@ -262,11 +300,21 @@ impl TraceDb {
                     dns_queries = hourly_stats.dns_queries + excluded.dns_queries,
                     dns_failures = hourly_stats.dns_failures + excluded.dns_failures,
                     dns_max_ms = MAX(hourly_stats.dns_max_ms, excluded.dns_max_ms),
+                    dns_domains = CASE
+                        WHEN excluded.dns_domains = '' THEN hourly_stats.dns_domains
+                        WHEN hourly_stats.dns_domains = '' THEN excluded.dns_domains
+                        WHEN LENGTH(hourly_stats.dns_domains) >= 200 THEN hourly_stats.dns_domains
+                        WHEN INSTR(hourly_stats.dns_domains, excluded.dns_domains) > 0 THEN hourly_stats.dns_domains
+                        ELSE SUBSTR(hourly_stats.dns_domains || ', ' || excluded.dns_domains, 1, 256)
+                    END,
                     cpu_ms = hourly_stats.cpu_ms + excluded.cpu_ms,
                     peak_ram_bytes = MAX(hourly_stats.peak_ram_bytes, excluded.peak_ram_bytes),
                     max_handles = MAX(hourly_stats.max_handles, excluded.max_handles),
                     max_threads = MAX(hourly_stats.max_threads, excluded.max_threads),
-                    crash_count = hourly_stats.crash_count + excluded.crash_count",
+                    crash_count = hourly_stats.crash_count + excluded.crash_count,
+                    peak_gpu_pct_x10 = MAX(hourly_stats.peak_gpu_pct_x10, excluded.peak_gpu_pct_x10),
+                    peak_vram_bytes = MAX(hourly_stats.peak_vram_bytes, excluded.peak_vram_bytes),
+                    wakeups = hourly_stats.wakeups + excluded.wakeups",
             )?;
             for item in hourly {
                 stmt.execute(params![
@@ -285,11 +333,15 @@ impl TraceDb {
                     item.dns_queries as i64,
                     item.dns_failures as i64,
                     item.dns_max_ms,
+                    item.dns_domains,
                     item.cpu_ms as i64,
                     item.peak_ram_bytes as i64,
                     item.max_handles as i64,
                     item.max_threads as i64,
                     item.crash_count as i64,
+                    item.peak_gpu_pct_x10 as i64,
+                    item.peak_vram_bytes as i64,
+                    item.wakeups as i64,
                 ])?;
             }
         }
@@ -309,6 +361,48 @@ impl TraceDb {
                     item.severity_ms,
                     item.summary,
                     item.events_json,
+                ])?;
+            }
+        }
+
+        if !drivers.is_empty() {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO driver_latency (
+                    bucket_hour, driver_name, kind, spike_count, max_us, total_us
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                ON CONFLICT(bucket_hour, driver_name, kind) DO UPDATE SET
+                    spike_count = driver_latency.spike_count + excluded.spike_count,
+                    max_us = MAX(driver_latency.max_us, excluded.max_us),
+                    total_us = driver_latency.total_us + excluded.total_us",
+            )?;
+            for item in drivers {
+                stmt.execute(params![
+                    item.bucket_hour,
+                    item.driver_name,
+                    item.kind,
+                    item.spike_count as i64,
+                    item.max_us as i64,
+                    item.total_us as i64,
+                ])?;
+            }
+        }
+
+        if !tasks.is_empty() {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO scheduled_tasks (
+                    bucket_hour, task_name, action_name, run_count, last_run_ms
+                ) VALUES (?1, ?2, ?3, ?4, ?5)
+                ON CONFLICT(bucket_hour, task_name, action_name) DO UPDATE SET
+                    run_count = scheduled_tasks.run_count + excluded.run_count,
+                    last_run_ms = MAX(scheduled_tasks.last_run_ms, excluded.last_run_ms)",
+            )?;
+            for item in tasks {
+                stmt.execute(params![
+                    item.bucket_hour,
+                    item.task_name,
+                    item.action_name,
+                    item.run_count as i64,
+                    item.last_run_ms,
                 ])?;
             }
         }
@@ -341,6 +435,12 @@ impl TraceDb {
         deleted += self
             .conn
             .execute("DELETE FROM hourly_stats WHERE bucket_hour < ?1", params![cutoff_hour])?;
+        deleted += self
+            .conn
+            .execute("DELETE FROM driver_latency WHERE bucket_hour < ?1", params![cutoff_hour])?;
+        deleted += self
+            .conn
+            .execute("DELETE FROM scheduled_tasks WHERE bucket_hour < ?1", params![cutoff_hour])?;
         Ok(deleted)
     }
 
@@ -351,7 +451,7 @@ impl TraceDb {
         limit: usize,
     ) -> Result<Vec<LaunchSummary>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, session_tag, pid, parent_pid, process_name, command_line,
+            "SELECT id, session_tag, pid, parent_pid, parent_name, process_name, command_line,
                     started_at_ms, startup_window_ms, dll_count, slowest_dll,
                     slowest_dll_gap_ms, io_read_bytes, io_write_bytes, io_ops,
                     total_io_wait_ms, exit_at_ms, reg_ops, access_denied,
@@ -369,30 +469,31 @@ impl TraceDb {
                 session_tag: row.get(1)?,
                 pid: row.get::<_, i64>(2)? as u32,
                 parent_pid: row.get::<_, i64>(3)? as u32,
-                process_name: row.get(4)?,
-                command_line: row.get(5)?,
-                started_at_ms: row.get(6)?,
-                startup_window_ms: row.get(7)?,
-                dll_count: row.get::<_, i64>(8)? as u32,
-                slowest_dll: row.get(9)?,
-                slowest_dll_gap_ms: row.get(10)?,
-                io_read_bytes: row.get::<_, i64>(11)? as u64,
-                io_write_bytes: row.get::<_, i64>(12)? as u64,
-                io_ops: row.get::<_, i64>(13)? as u64,
-                total_io_wait_ms: row.get(14)?,
-                exit_at_ms: row.get(15)?,
-                reg_ops: row.get::<_, i64>(16)? as u64,
-                access_denied: row.get::<_, i64>(17)? as u32,
-                net_bytes: row.get::<_, i64>(18)? as u64,
-                net_hosts: row.get(19)?,
-                top_files: row.get(20)?,
-                top_reg_keys: row.get(21)?,
-                child_procs: row.get(22)?,
-                exit_status: row.get(23)?,
-                hard_faults: row.get::<_, i64>(24)? as u64,
-                dns_queries: row.get::<_, i64>(25)? as u32,
-                dns_max_ms: row.get(26)?,
-                dns_domains: row.get(27)?,
+                parent_name: row.get(4)?,
+                process_name: row.get(5)?,
+                command_line: row.get(6)?,
+                started_at_ms: row.get(7)?,
+                startup_window_ms: row.get(8)?,
+                dll_count: row.get::<_, i64>(9)? as u32,
+                slowest_dll: row.get(10)?,
+                slowest_dll_gap_ms: row.get(11)?,
+                io_read_bytes: row.get::<_, i64>(12)? as u64,
+                io_write_bytes: row.get::<_, i64>(13)? as u64,
+                io_ops: row.get::<_, i64>(14)? as u64,
+                total_io_wait_ms: row.get(15)?,
+                exit_at_ms: row.get(16)?,
+                reg_ops: row.get::<_, i64>(17)? as u64,
+                access_denied: row.get::<_, i64>(18)? as u32,
+                net_bytes: row.get::<_, i64>(19)? as u64,
+                net_hosts: row.get(20)?,
+                top_files: row.get(21)?,
+                top_reg_keys: row.get(22)?,
+                child_procs: row.get(23)?,
+                exit_status: row.get(24)?,
+                hard_faults: row.get::<_, i64>(25)? as u64,
+                dns_queries: row.get::<_, i64>(26)? as u32,
+                dns_max_ms: row.get(27)?,
+                dns_domains: row.get(28)?,
             })
         })?;
 
@@ -419,6 +520,8 @@ impl TraceDb {
             TopSort::Handles => "peak_handles DESC",
             TopSort::HardFaults => "total_faults DESC",
             TopSort::Dns => "total_dns DESC, max_dns_ms DESC",
+            TopSort::Gpu => "peak_gpu_x10 DESC, peak_vram DESC",
+            TopSort::Vram => "peak_vram DESC, peak_gpu_x10 DESC",
         };
 
         let sql = format!(
@@ -438,11 +541,15 @@ impl TraceDb {
                 SUM(dns_queries) AS total_dns,
                 SUM(dns_failures) AS total_dns_fail,
                 MAX(dns_max_ms) AS max_dns_ms,
+                MAX(dns_domains) AS sample_dns_domains,
                 SUM(cpu_ms) AS total_cpu,
                 MAX(peak_ram_bytes) AS peak_ram,
                 MAX(max_handles) AS peak_handles,
                 MAX(max_threads) AS peak_threads,
-                SUM(crash_count) AS total_crashes
+                SUM(crash_count) AS total_crashes,
+                MAX(peak_gpu_pct_x10) AS peak_gpu_x10,
+                MAX(peak_vram_bytes) AS peak_vram,
+                SUM(wakeups) AS total_wakeups
              FROM hourly_stats
              WHERE bucket_hour >= ?1
              GROUP BY process_name
@@ -468,14 +575,84 @@ impl TraceDb {
                 dns_queries: row.get::<_, i64>(12)? as u64,
                 dns_failures: row.get::<_, i64>(13)? as u64,
                 dns_max_ms: row.get(14)?,
-                cpu_ms: row.get::<_, i64>(15)? as u64,
-                peak_ram_bytes: row.get::<_, i64>(16)? as u64,
-                max_handles: row.get::<_, i64>(17)? as u32,
-                max_threads: row.get::<_, i64>(18)? as u32,
-                crash_count: row.get::<_, i64>(19)? as u64,
+                dns_domains: row.get(15)?,
+                cpu_ms: row.get::<_, i64>(16)? as u64,
+                peak_ram_bytes: row.get::<_, i64>(17)? as u64,
+                max_handles: row.get::<_, i64>(18)? as u32,
+                max_threads: row.get::<_, i64>(19)? as u32,
+                crash_count: row.get::<_, i64>(20)? as u64,
+                peak_gpu_pct_x10: row.get::<_, i64>(21)? as u32,
+                peak_vram_bytes: row.get::<_, i64>(22)? as u64,
+                wakeups: row.get::<_, i64>(23)? as u64,
             })
         })?;
 
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    /// Aggregates top kernel drivers by peak DPC/ISR latency since `since_hour`.
+    pub fn query_top_drivers(
+        &self,
+        since_hour: i64,
+        limit: usize,
+    ) -> Result<Vec<DriverLatencyStat>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT
+                MIN(bucket_hour) AS first_hour,
+                driver_name,
+                kind,
+                SUM(spike_count) AS total_spikes,
+                MAX(max_us) AS peak_us,
+                SUM(total_us) AS sum_us
+             FROM driver_latency
+             WHERE bucket_hour >= ?1
+             GROUP BY driver_name, kind
+             ORDER BY peak_us DESC, sum_us DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![since_hour, limit as i64], |row| {
+            Ok(DriverLatencyStat {
+                bucket_hour: row.get(0)?,
+                driver_name: row.get(1)?,
+                kind: row.get(2)?,
+                spike_count: row.get::<_, i64>(3)? as u64,
+                max_us: row.get::<_, i64>(4)? as u64,
+                total_us: row.get::<_, i64>(5)? as u64,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    /// Aggregates Task Scheduler activations by task and action since `since_hour`.
+    pub fn query_scheduled_tasks(
+        &self,
+        since_hour: i64,
+        limit: usize,
+    ) -> Result<Vec<ScheduledTaskStat>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT
+                MIN(bucket_hour) AS first_hour,
+                task_name,
+                action_name,
+                SUM(run_count) AS total_runs,
+                MAX(last_run_ms) AS latest_ms
+             FROM scheduled_tasks
+             WHERE bucket_hour >= ?1
+             GROUP BY task_name, action_name
+             ORDER BY total_runs DESC, latest_ms DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![since_hour, limit as i64], |row| {
+            Ok(ScheduledTaskStat {
+                bucket_hour: row.get(0)?,
+                task_name: row.get(1)?,
+                action_name: row.get(2)?,
+                run_count: row.get::<_, i64>(3)? as u64,
+                last_run_ms: row.get(4)?,
+            })
+        })?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(Into::into)
     }
@@ -487,7 +664,7 @@ impl TraceDb {
         min_count: u64,
     ) -> Result<Vec<SpawnStormRow>> {
         let mut stmt = self.conn.prepare(
-            "SELECT process_name, parent_pid, command_line,
+            "SELECT process_name, parent_pid, MAX(parent_name) AS p_name, command_line,
                     COUNT(*) AS cnt,
                     SUM(reg_ops) AS total_reg,
                     SUM(io_write_bytes) AS total_write
@@ -503,10 +680,11 @@ impl TraceDb {
             Ok(SpawnStormRow {
                 process_name: row.get(0)?,
                 parent_pid: row.get::<_, i64>(1)? as u32,
-                command_line: row.get(2)?,
-                count: row.get::<_, i64>(3)? as u64,
-                total_reg_ops: row.get::<_, i64>(4)? as u64,
-                total_write_bytes: row.get::<_, i64>(5)? as u64,
+                parent_name: row.get(2)?,
+                command_line: row.get(3)?,
+                count: row.get::<_, i64>(4)? as u64,
+                total_reg_ops: row.get::<_, i64>(5)? as u64,
+                total_write_bytes: row.get::<_, i64>(6)? as u64,
             })
         })?;
 
@@ -660,6 +838,41 @@ impl TraceDb {
         let after = fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
         Ok((before, after))
     }
+
+    /// Prunes the oldest 10% of `spikes` and `launches` if `db + wal` exceeds `max_bytes`.
+    pub fn enforce_size_limit(&self, max_bytes: u64) -> Result<usize> {
+        if max_bytes == 0 {
+            return Ok(0);
+        }
+        let main_bytes = fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        let wal_path = PathBuf::from(format!("{}-wal", self.path.display()));
+        let wal_bytes = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        if main_bytes.saturating_add(wal_bytes) <= max_bytes {
+            return Ok(0);
+        }
+
+        let mut deleted = 0usize;
+        deleted += self.conn.execute(
+            "DELETE FROM spikes WHERE id IN (
+                SELECT id FROM spikes ORDER BY detected_at_ms ASC
+                LIMIT MAX(1, (SELECT COUNT(*) FROM spikes) / 10)
+            )",
+            [],
+        )?;
+        deleted += self.conn.execute(
+            "DELETE FROM launches WHERE id IN (
+                SELECT id FROM launches ORDER BY started_at_ms ASC
+                LIMIT MAX(1, (SELECT COUNT(*) FROM launches) / 10)
+            )",
+            [],
+        )?;
+
+        if deleted > 0 {
+            self.conn
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
+        }
+        Ok(deleted)
+    }
 }
 
 fn ensure_column(conn: &Connection, table: &str, column: &str, ddl: &str) -> Result<()> {
@@ -688,6 +901,7 @@ mod tests {
             session_tag: tag.map(str::to_string),
             pid: 1000,
             parent_pid: 400,
+            parent_name: "services.exe".to_string(),
             process_name: name.to_string(),
             command_line: format!("{name} --flag"),
             started_at_ms,
@@ -746,11 +960,15 @@ mod tests {
             dns_queries: 5,
             dns_failures: 1,
             dns_max_ms: 120,
+            dns_domains: "example.com".to_string(),
             cpu_ms: 500,
             peak_ram_bytes: 128 * 1024 * 1024,
             max_handles: 300,
             max_threads: 16,
             crash_count: 1,
+            peak_gpu_pct_x10: 250,
+            peak_vram_bytes: 512 * 1024 * 1024,
+            wakeups: 7,
         }];
         let spikes = vec![SpikeSnapshot {
             id: 0,
@@ -762,9 +980,26 @@ mod tests {
             summary: "code.exe startup took 890 ms".to_string(),
             events_json: "[]".to_string(),
         }];
+        let drivers = vec![DriverLatencyStat {
+            bucket_hour: 100,
+            driver_name: "nvlddmkm.sys".to_string(),
+            kind: "DPC".to_string(),
+            spike_count: 2,
+            max_us: 3500,
+            total_us: 5000,
+        }];
+        let tasks = vec![ScheduledTaskStat {
+            bucket_hour: 100,
+            task_name: r"\Demo\Heartbeat".to_string(),
+            action_name: "pwsh.exe".to_string(),
+            run_count: 3,
+            last_run_ms: 15_000,
+        }];
 
-        db.flush_batch(&launches, &hourly, &spikes).unwrap();
-        db.flush_batch(&[], &hourly, &[]).unwrap();
+        db.flush_batch(&launches, &hourly, &spikes, &drivers, &tasks)
+            .unwrap();
+        db.flush_batch(&[], &hourly, &[], &drivers, &tasks)
+            .unwrap();
 
         let top = db.query_top_processes(0, TopSort::RegOps, 10).unwrap();
         assert_eq!(top.len(), 1);
@@ -782,6 +1017,19 @@ mod tests {
         assert_eq!(top[0].peak_ram_bytes, 128 * 1024 * 1024);
         assert_eq!(top[0].max_handles, 300);
         assert_eq!(top[0].crash_count, 2);
+        assert_eq!(top[0].peak_gpu_pct_x10, 250);
+        assert_eq!(top[0].peak_vram_bytes, 512 * 1024 * 1024);
+        assert_eq!(top[0].wakeups, 14);
+
+        let top_drivers = db.query_top_drivers(0, 5).unwrap();
+        assert_eq!(top_drivers.len(), 1);
+        assert_eq!(top_drivers[0].spike_count, 4);
+        assert_eq!(top_drivers[0].max_us, 3500);
+
+        let top_tasks = db.query_scheduled_tasks(0, 5).unwrap();
+        assert_eq!(top_tasks.len(), 1);
+        assert_eq!(top_tasks[0].run_count, 6);
+        assert_eq!(top_tasks[0].action_name, "pwsh.exe");
 
         let slowest = db.query_slowest_launches(0, 5).unwrap();
         assert_eq!(slowest.len(), 2);
@@ -866,7 +1114,7 @@ mod tests {
             sample_launch(Some("before"), "explorer.exe", 10_005_000, 300),
             sample_launch(Some("after"), "explorer.exe", 20_000_000, 200),
         ];
-        db.flush_batch(&batch, &[], &[]).unwrap();
+        db.flush_batch(&batch, &[], &[], &[], &[]).unwrap();
 
         let diff = db.query_diff("before", "after").unwrap();
         assert_eq!(diff.len(), 1);
@@ -880,6 +1128,38 @@ mod tests {
         let remaining = db.query_slowest_launches(0, 10).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].session_tag.as_deref(), Some("after"));
+    }
+
+    #[test]
+    fn enforce_size_limit_prunes_oldest_rows_when_over_cap() {
+        let dir = tempfile_path("size_limit.db");
+        let mut db = TraceDb::open(&dir).unwrap();
+
+        let big_payload = "x".repeat(4096);
+        let mut launches = Vec::new();
+        let mut spikes = Vec::new();
+        for i in 0..20i64 {
+            launches.push(sample_launch(None, "app.exe", 1_000 + i * 100, 100));
+            spikes.push(SpikeSnapshot {
+                id: 0,
+                detected_at_ms: 1_000 + i * 100,
+                kind: "slow_io".to_string(),
+                pid: 1000,
+                process_name: "app.exe".to_string(),
+                severity_ms: 150,
+                summary: "spike".to_string(),
+                events_json: big_payload.clone(),
+            });
+        }
+        db.flush_batch(&launches, &[], &spikes, &[], &[]).unwrap();
+
+        let deleted = db.enforce_size_limit(10_240).unwrap();
+        assert!(deleted >= 4);
+        assert!(db.query_spikes(0, 100).unwrap().len() < 20);
+        assert!(db.query_slowest_launches(0, 100).unwrap().len() < 20);
+
+        drop(db);
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
     }
 
     fn tempfile_path(name: &str) -> PathBuf {

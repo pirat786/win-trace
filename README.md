@@ -4,8 +4,8 @@ Kernel-level Windows ETW profiler, 24/7 background telemetry daemon, and SQLite 
 
 ## Features
 
-- **24/7 Background Daemon (`daemon`)**: Subscribes to Windows kernel ETW (`Process`, `Thread`, `ImageLoad`, `DiskIo`, `FileIo`, `Registry`, `TcpIp`, `HardPageFault`), a companion `Microsoft-Windows-DNS-Client` ETW session (domains + latency), and a 5-second `ProcessSampler` (CPU, RAM, handles, threads). Tracks startup bursts, slowest DLL gaps, top files/registry keys, `STATUS_ACCESS_DENIED`, network endpoints, DNS stalls, non-zero exits, and spawned children, while keeping a 30-second in-memory Flight Recorder ring buffer that saves up to 500 PID-scoped events per spike.
-- **Automated Diagnostics (`advise`)**: Scans the collected SQLite database to surface spawn loops, registry spam, slow DLLs, DNS stalls, I/O & hard page-fault pressure, memory/handle bloat, and crashes.
+- **24/7 Background Daemon (`daemon`)**: Subscribes to Windows kernel ETW (`Process`, `Thread`, `ImageLoad`, `DiskIo`, `FileIo`, `Registry`, `TcpIp` IPv4/IPv6, `UdpIp` IPv4/IPv6, `HardPageFault`, kernel `DPC`/`ISR` driver latency, CPU wakeups), companion `Microsoft-Windows-DNS-Client` and `Microsoft-Windows-TaskScheduler` ETW sessions, and a 5-second `ProcessSampler` (CPU, RAM, handles, threads, `svchost.exe [ServiceName]`, PDH per-process GPU% and Dedicated VRAM). Tracks startup bursts, slowest DLL gaps, top files/registry keys, `STATUS_ACCESS_DENIED`, network endpoints, DNS stalls, kernel driver latency spikes, scheduled tasks, non-zero exits, and spawned children, while keeping a 30-second in-memory Flight Recorder ring buffer that saves up to 500 PID-scoped events per spike.
+- **Automated Diagnostics (`advise`)**: Scans the collected SQLite database to surface spawn loops, registry spam, slow DLLs, DNS stalls, kernel driver DPC/ISR spikes, frequent Task Scheduler jobs, I/O & hard page-fault pressure, memory/handle/GPU/VRAM bloat, and crashes.
 - **Targeted Launch Tracing (`trace`)**: Measures startup timing, loaded DLL count, slowest DLL stall gap, File/Disk I/O wait, top files/registry keys, permission denials, network endpoints, and child processes (use `--include-existing` to attach to already-running instances like the main `explorer.exe` shell).
 - **A/B Optimization Diff (`diff`)**: Compare startup times and I/O wait before/after system tweaks using `--tag`.
 - **Perfetto Export (`export`)**: Exports any captured spike snapshot to Chrome Trace / Perfetto JSON (`https://ui.perfetto.dev`).
@@ -38,10 +38,12 @@ cargo build --release
 .\target\release\win-trace.exe report --hours 24
 .\target\release\win-trace.exe advise --hours 24
 .\target\release\win-trace.exe top --sort cpu --hours 24
+.\target\release\win-trace.exe top --sort vram --hours 24
+.\target\release\win-trace.exe top --sort gpu --hours 24
 .\target\release\win-trace.exe top --sort io-wait --hours 24
 .\target\release\win-trace.exe spikes --hours 24
 .\target\release\win-trace.exe diff before after
 .\target\release\win-trace.exe export 1 -o spike-1.json
 ```
 
-Default database path: `%LOCALAPPDATA%\win-trace\trace.db` (override with `--db <path>`).
+Default database path: `%LOCALAPPDATA%\win-trace\trace.db` (override with `--db <path>`). The daemon caps database size at 20 GB by default (`--max-db-gb 20`, `0` for unlimited).

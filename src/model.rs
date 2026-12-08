@@ -102,6 +102,23 @@ pub enum RawKernelEvent {
         ram_bytes: u64,
         handle_count: u32,
         thread_count: u32,
+        gpu_pct_x10: u32,
+        vram_bytes: u64,
+    },
+    DriverLatency {
+        ts_us: i64,
+        driver_name: String,
+        kind: String,
+        dur_us: u64,
+    },
+    ScheduledTask {
+        ts_us: i64,
+        task_name: String,
+        action_name: String,
+    },
+    PowerWake {
+        ts_us: i64,
+        pid: u32,
     },
 }
 
@@ -123,6 +140,7 @@ pub struct LaunchSummary {
     pub session_tag: Option<String>,
     pub pid: u32,
     pub parent_pid: u32,
+    pub parent_name: String,
     pub process_name: String,
     pub command_line: String,
     pub started_at_ms: i64,
@@ -167,11 +185,36 @@ pub struct HourlyProcessStat {
     pub dns_queries: u64,
     pub dns_failures: u64,
     pub dns_max_ms: i64,
+    pub dns_domains: String,
     pub cpu_ms: u64,
     pub peak_ram_bytes: u64,
     pub max_handles: u32,
     pub max_threads: u32,
     pub crash_count: u64,
+    pub peak_gpu_pct_x10: u32,
+    pub peak_vram_bytes: u64,
+    pub wakeups: u64,
+}
+
+/// Aggregated kernel driver DPC/ISR latency spikes per hour.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriverLatencyStat {
+    pub bucket_hour: i64,
+    pub driver_name: String,
+    pub kind: String,
+    pub spike_count: u64,
+    pub max_us: u64,
+    pub total_us: u64,
+}
+
+/// Aggregated Windows Task Scheduler runs per hour.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledTaskStat {
+    pub bucket_hour: i64,
+    pub task_name: String,
+    pub action_name: String,
+    pub run_count: u64,
+    pub last_run_ms: i64,
 }
 
 /// Captured Flight Recorder snapshot triggered by a latency spike.
@@ -215,6 +258,7 @@ pub struct DbOverview {
 pub struct SpawnStormRow {
     pub process_name: String,
     pub parent_pid: u32,
+    pub parent_name: String,
     pub command_line: String,
     pub count: u64,
     pub total_reg_ops: u64,
@@ -235,4 +279,6 @@ pub enum TopSort {
     Handles,
     HardFaults,
     Dns,
+    Gpu,
+    Vram,
 }

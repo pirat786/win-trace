@@ -1,10 +1,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use anyhow::{Context, Result};
-use serde_json::{json, Value};
-
 use crate::model::{
-    CompactEvent, FileIoOp, HourlyProcessStat, LaunchSummary, RawKernelEvent, SpikeSnapshot,
+    CompactEvent, DriverLatencyStat, FileIoOp, HourlyProcessStat, LaunchSummary, RawKernelEvent,
+    ScheduledTaskStat, SpikeSnapshot,
 };
 
 const SPIKE_COOLDOWN_MS: i64 = 15_000;
@@ -41,11 +39,17 @@ pub struct FlushBatch {
     pub launches: Vec<LaunchSummary>,
     pub hourly: Vec<HourlyProcessStat>,
     pub spikes: Vec<SpikeSnapshot>,
+    pub drivers: Vec<DriverLatencyStat>,
+    pub tasks: Vec<ScheduledTaskStat>,
 }
 
 impl FlushBatch {
     pub fn is_empty(&self) -> bool {
-        self.launches.is_empty() && self.hourly.is_empty() && self.spikes.is_empty()
+        self.launches.is_empty()
+            && self.hourly.is_empty()
+            && self.spikes.is_empty()
+            && self.drivers.is_empty()
+            && self.tasks.is_empty()
     }
 }
 
@@ -53,6 +57,7 @@ impl FlushBatch {
 struct ActiveProcess {
     pid: u32,
     parent_pid: u32,
+    parent_name: String,
     process_name: String,
     command_line: String,
     started_at_us: i64,
@@ -85,6 +90,7 @@ impl ActiveProcess {
     fn new(
         pid: u32,
         parent_pid: u32,
+        parent_name: String,
         process_name: String,
         command_line: String,
         started_at_us: i64,
@@ -92,6 +98,7 @@ impl ActiveProcess {
         Self {
             pid,
             parent_pid,
+            parent_name,
             process_name,
             command_line,
             started_at_us,
@@ -180,6 +187,7 @@ impl ActiveProcess {
             session_tag,
             pid: self.pid,
             parent_pid: self.parent_pid,
+            parent_name: self.parent_name.clone(),
             process_name: self.process_name.clone(),
             command_line: self.command_line.clone(),
             started_at_ms: self.started_at_us / 1_000,
@@ -214,6 +222,9 @@ pub struct Aggregator {
     pid_names: HashMap<u32, String>,
     active_processes: HashMap<u32, ActiveProcess>,
     hourly_stats: HashMap<(i64, String), HourlyProcessStat>,
+    hourly_dns_domains: HashMap<(i64, String), HashSet<String>>,
+    driver_latency: HashMap<(i64, String, String), DriverLatencyStat>,
+    scheduled_tasks: HashMap<(i64, String, String), ScheduledTaskStat>,
     flight_recorder: VecDeque<CompactEvent>,
     pending_spikes: Vec<SpikeSnapshot>,
     last_spike_at_ms: HashMap<(u32, String), i64>,
@@ -226,6 +237,9 @@ impl Aggregator {
             pid_names: HashMap::new(),
             active_processes: HashMap::new(),
             hourly_stats: HashMap::new(),
+            hourly_dns_domains: HashMap::new(),
+            driver_latency: HashMap::new(),
+            scheduled_tasks: HashMap::new(),
             flight_recorder: VecDeque::with_capacity(1024),
             pending_spikes: Vec::new(),
             last_spike_at_ms: HashMap::new(),
@@ -240,6 +254,7 @@ impl Aggregator {
             ActiveProcess::new(
                 pid,
                 0,
+                String::new(),
                 proc_name,
                 "[existing process]".to_string(),
                 now_us,
@@ -258,6 +273,11 @@ impl Aggregator {
                 command_line,
             } => {
                 let proc_name = normalize_proc_name(&image_name, pid);
+                let parent_name = if parent_pid != 0 {
+                    self.resolve_proc_name(parent_pid)
+                } else {
+                    String::new()
+                };
                 self.pid_names.insert(pid, proc_name.clone());
 
                 if let Some(parent) = self.active_processes.get_mut(&parent_pid) {
@@ -280,7 +300,14 @@ impl Aggregator {
 
                 self.active_processes.insert(
                     pid,
-                    ActiveProcess::new(pid, parent_pid, proc_name, command_line, ts_us),
+                    ActiveProcess::new(
+                        pid,
+                        parent_pid,
+                        parent_name,
+                        proc_name,
+                        command_line,
+                        ts_us,
+                    ),
                 );
             }
             RawKernelEvent::ProcessRundown { pid, image_name } => {
@@ -643,6 +670,15 @@ impl Aggregator {
                     entry.dns_max_ms = dur_ms;
                 }
 
+                let bucket_hour = ts_us / 3_600_000_000;
+                let dom_set = self
+                    .hourly_dns_domains
+                    .entry((bucket_hour, proc_name.clone()))
+                    .or_default();
+                if dom_set.len() < 16 {
+                    dom_set.insert(domain.clone());
+                }
+
                 let window_us = (self.config.startup_window_ms as i64) * 1_000;
                 if let Some(active) = self.active_processes.get_mut(&pid) {
                     if ts_us >= active.started_at_us
@@ -678,15 +714,82 @@ impl Aggregator {
                 ram_bytes,
                 handle_count,
                 thread_count,
+                gpu_pct_x10,
+                vram_bytes,
             } => {
                 let proc_name = normalize_proc_name(&process_name, pid);
-                self.pid_names.entry(pid).or_insert_with(|| proc_name.clone());
+                if proc_name.contains('[') {
+                    self.pid_names.insert(pid, proc_name.clone());
+                } else {
+                    self.pid_names.entry(pid).or_insert_with(|| proc_name.clone());
+                }
 
                 let entry = self.hourly_entry(ts_us, &proc_name);
                 entry.cpu_ms += cpu_ms;
                 entry.peak_ram_bytes = entry.peak_ram_bytes.max(ram_bytes);
                 entry.max_handles = entry.max_handles.max(handle_count);
                 entry.max_threads = entry.max_threads.max(thread_count);
+                entry.peak_gpu_pct_x10 = entry.peak_gpu_pct_x10.max(gpu_pct_x10);
+                entry.peak_vram_bytes = entry.peak_vram_bytes.max(vram_bytes);
+            }
+            RawKernelEvent::DriverLatency {
+                ts_us,
+                driver_name,
+                kind,
+                dur_us,
+            } => {
+                let bucket_hour = ts_us / 3_600_000_000;
+                let key = (bucket_hour, driver_name.clone(), kind.clone());
+                let entry = self
+                    .driver_latency
+                    .entry(key)
+                    .or_insert_with(|| DriverLatencyStat {
+                        bucket_hour,
+                        driver_name: driver_name.clone(),
+                        kind: kind.clone(),
+                        spike_count: 0,
+                        max_us: 0,
+                        total_us: 0,
+                    });
+                entry.spike_count += 1;
+                entry.max_us = entry.max_us.max(dur_us);
+                entry.total_us += dur_us;
+
+                if dur_us >= 2_000 {
+                    self.push_ring(CompactEvent {
+                        ts_us,
+                        dur_us,
+                        pid: 4,
+                        cat: kind,
+                        name: driver_name,
+                        bytes: 0,
+                    });
+                }
+            }
+            RawKernelEvent::ScheduledTask {
+                ts_us,
+                task_name,
+                action_name,
+            } => {
+                let bucket_hour = ts_us / 3_600_000_000;
+                let key = (bucket_hour, task_name.clone(), action_name.clone());
+                let entry = self
+                    .scheduled_tasks
+                    .entry(key)
+                    .or_insert_with(|| ScheduledTaskStat {
+                        bucket_hour,
+                        task_name,
+                        action_name,
+                        run_count: 0,
+                        last_run_ms: 0,
+                    });
+                entry.run_count += 1;
+                entry.last_run_ms = entry.last_run_ms.max(ts_us / 1_000);
+            }
+            RawKernelEvent::PowerWake { ts_us, pid } => {
+                let proc_name = self.resolve_proc_name(pid);
+                let entry = self.hourly_entry(ts_us, &proc_name);
+                entry.wakeups += 1;
             }
         }
     }
@@ -748,13 +851,31 @@ impl Aggregator {
             self.pid_names.clear();
         }
 
-        let hourly: Vec<HourlyProcessStat> = self.hourly_stats.drain().map(|(_, v)| v).collect();
+        let mut domain_map = std::mem::take(&mut self.hourly_dns_domains);
+        let hourly: Vec<HourlyProcessStat> = self
+            .hourly_stats
+            .drain()
+            .map(|((bucket_hour, proc_name), mut stat)| {
+                if let Some(domains) = domain_map.remove(&(bucket_hour, proc_name)) {
+                    let mut list: Vec<&str> = domains.iter().map(String::as_str).collect();
+                    list.sort_unstable();
+                    stat.dns_domains = list.join(", ");
+                }
+                stat
+            })
+            .collect();
         let spikes = std::mem::take(&mut self.pending_spikes);
+        let drivers: Vec<DriverLatencyStat> =
+            self.driver_latency.drain().map(|(_, v)| v).collect();
+        let tasks: Vec<ScheduledTaskStat> =
+            self.scheduled_tasks.drain().map(|(_, v)| v).collect();
 
         FlushBatch {
             launches,
             hourly,
             spikes,
+            drivers,
+            tasks,
         }
     }
 
@@ -795,11 +916,15 @@ impl Aggregator {
             dns_queries: 0,
             dns_failures: 0,
             dns_max_ms: 0,
+            dns_domains: String::new(),
             cpu_ms: 0,
             peak_ram_bytes: 0,
             max_handles: 0,
             max_threads: 0,
             crash_count: 0,
+            peak_gpu_pct_x10: 0,
+            peak_vram_bytes: 0,
+            wakeups: 0,
         })
     }
 
@@ -884,42 +1009,6 @@ impl Aggregator {
     }
 }
 
-/// Converts a stored `SpikeSnapshot` into Chrome Trace / Perfetto JSON (`ui.perfetto.dev`).
-pub fn build_perfetto_json(spike: &SpikeSnapshot) -> Result<String> {
-    let events: Vec<CompactEvent> = serde_json::from_str(&spike.events_json)
-        .context("failed to parse spike events_json")?;
-
-    let mut trace_events: Vec<Value> = Vec::with_capacity(events.len() + 1);
-    for ev in &events {
-        trace_events.push(json!({
-            "ph": "X",
-            "ts": ev.ts_us,
-            "dur": ev.dur_us.max(1),
-            "pid": ev.pid,
-            "tid": 1,
-            "cat": ev.cat,
-            "name": ev.name,
-            "args": {
-                "bytes": ev.bytes
-            }
-        }));
-    }
-
-    let root = json!({
-        "displayTimeUnit": "ms",
-        "metadata": {
-            "spike_id": spike.id,
-            "kind": spike.kind,
-            "process_name": spike.process_name,
-            "severity_ms": spike.severity_ms,
-            "summary": spike.summary,
-        },
-        "traceEvents": trace_events
-    });
-
-    serde_json::to_string_pretty(&root).context("failed to serialize Perfetto JSON")
-}
-
 fn format_top_counts(map: &HashMap<String, u32>, limit: usize) -> String {
     if map.is_empty() {
         return String::new();
@@ -980,6 +1069,8 @@ pub(crate) fn basename(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::perfetto::build_perfetto_json;
+    use serde_json::Value;
 
     #[test]
     fn startup_window_registry_network_permissions_and_children_are_tracked() {
@@ -1067,6 +1158,7 @@ mod tests {
             .find(|l| l.process_name == "explorer.exe")
             .unwrap();
         assert_eq!(exp.dll_count, 3);
+        assert_eq!(exp.parent_name, "svchost.exe");
         assert_eq!(exp.slowest_dll.as_deref(), Some("SlowShellExt.dll"));
         assert_eq!(exp.slowest_dll_gap_ms, 420);
         assert_eq!(exp.startup_window_ms, 500);
@@ -1223,6 +1315,8 @@ mod tests {
             ram_bytes: 256 * 1024 * 1024,
             handle_count: 150,
             thread_count: 12,
+            gpu_pct_x10: 155,
+            vram_bytes: 128 * 1024 * 1024,
         });
         agg.ingest(RawKernelEvent::ProcessEnd {
             ts_us: t0 + 100_000,
@@ -1249,7 +1343,110 @@ mod tests {
         assert_eq!(stat.max_handles, 150);
         assert_eq!(stat.max_threads, 12);
         assert_eq!(stat.crash_count, 1);
+        assert_eq!(stat.dns_domains, "telemetry.example.com");
 
         assert!(batch.spikes.iter().any(|s| s.kind == "slow_dns"));
+    }
+
+    #[test]
+    fn svchost_sample_upgrades_rundown_name_for_subsequent_io() {
+        let mut agg = Aggregator::new(AggregatorConfig::default());
+        let t0 = 1_700_000_000_000_000i64;
+
+        agg.ingest(RawKernelEvent::ProcessRundown {
+            pid: 3333,
+            image_name: "svchost.exe".to_string(),
+        });
+        agg.ingest(RawKernelEvent::ProcessSample {
+            ts_us: t0,
+            pid: 3333,
+            process_name: "svchost.exe [SysMain]".to_string(),
+            cpu_ms: 100,
+            ram_bytes: 120 * 1024 * 1024,
+            handle_count: 200,
+            thread_count: 10,
+            gpu_pct_x10: 0,
+            vram_bytes: 0,
+        });
+        agg.ingest(RawKernelEvent::DiskIo {
+            ts_us: t0 + 50_000,
+            dur_us: 12_000,
+            pid: 3333,
+            is_write: false,
+            bytes: 1024 * 1024,
+            disk_number: 0,
+        });
+
+        let batch = agg.drain_ready((t0 / 1_000) + 1_000, true);
+        let stat = batch
+            .hourly
+            .iter()
+            .find(|h| h.process_name == "svchost.exe [SysMain]")
+            .expect("expected upgraded svchost.exe [SysMain] bucket");
+        assert_eq!(stat.read_bytes, 1024 * 1024);
+        assert_eq!(stat.io_wait_ms, 12);
+    }
+
+    #[test]
+    fn driver_latency_tasks_gpu_and_power_wake_are_aggregated() {
+        let mut agg = Aggregator::new(AggregatorConfig::default());
+        let t0 = 1_700_000_000_000_000i64;
+
+        agg.ingest(RawKernelEvent::ProcessRundown {
+            pid: 777,
+            image_name: "game.exe".to_string(),
+        });
+        agg.ingest(RawKernelEvent::ProcessSample {
+            ts_us: t0,
+            pid: 777,
+            process_name: "game.exe".to_string(),
+            cpu_ms: 150,
+            ram_bytes: 512 * 1024 * 1024,
+            handle_count: 400,
+            thread_count: 24,
+            gpu_pct_x10: 845,
+            vram_bytes: 2 * 1024 * 1024 * 1024,
+        });
+        agg.ingest(RawKernelEvent::PowerWake {
+            ts_us: t0 + 10_000,
+            pid: 777,
+        });
+        agg.ingest(RawKernelEvent::DriverLatency {
+            ts_us: t0 + 20_000,
+            driver_name: "nvlddmkm.sys".to_string(),
+            kind: "DPC".to_string(),
+            dur_us: 3_200,
+        });
+        agg.ingest(RawKernelEvent::DriverLatency {
+            ts_us: t0 + 30_000,
+            driver_name: "nvlddmkm.sys".to_string(),
+            kind: "DPC".to_string(),
+            dur_us: 900,
+        });
+        agg.ingest(RawKernelEvent::ScheduledTask {
+            ts_us: t0 + 40_000,
+            task_name: r"\Microsoft\Windows\Update\Run".to_string(),
+            action_name: "updater.exe".to_string(),
+        });
+
+        let batch = agg.drain_ready((t0 / 1_000) + 1_000, true);
+        let proc_stat = batch
+            .hourly
+            .iter()
+            .find(|h| h.process_name == "game.exe")
+            .unwrap();
+        assert_eq!(proc_stat.peak_gpu_pct_x10, 845);
+        assert_eq!(proc_stat.peak_vram_bytes, 2 * 1024 * 1024 * 1024);
+        assert_eq!(proc_stat.wakeups, 1);
+
+        assert_eq!(batch.drivers.len(), 1);
+        assert_eq!(batch.drivers[0].driver_name, "nvlddmkm.sys");
+        assert_eq!(batch.drivers[0].spike_count, 2);
+        assert_eq!(batch.drivers[0].max_us, 3_200);
+        assert_eq!(batch.drivers[0].total_us, 4_100);
+
+        assert_eq!(batch.tasks.len(), 1);
+        assert_eq!(batch.tasks[0].task_name, r"\Microsoft\Windows\Update\Run");
+        assert_eq!(batch.tasks[0].run_count, 1);
     }
 }
