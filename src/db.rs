@@ -6,7 +6,8 @@ use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::model::{
-    DbOverview, HourlyProcessStat, LaunchSummary, ProcessDiffRow, SpikeSnapshot, TopSort,
+    DbOverview, HourlyProcessStat, LaunchSummary, ProcessDiffRow, SpawnStormRow, SpikeSnapshot,
+    TopSort,
 };
 
 const SCHEMA_SQL: &str = r#"
@@ -33,7 +34,12 @@ CREATE TABLE IF NOT EXISTS launches (
     net_hosts TEXT NOT NULL DEFAULT '',
     top_files TEXT NOT NULL DEFAULT '',
     top_reg_keys TEXT NOT NULL DEFAULT '',
-    child_procs TEXT NOT NULL DEFAULT ''
+    child_procs TEXT NOT NULL DEFAULT '',
+    exit_status INTEGER,
+    hard_faults INTEGER NOT NULL DEFAULT 0,
+    dns_queries INTEGER NOT NULL DEFAULT 0,
+    dns_max_ms INTEGER NOT NULL DEFAULT 0,
+    dns_domains TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_launches_started ON launches(started_at_ms);
@@ -52,6 +58,15 @@ CREATE TABLE IF NOT EXISTS hourly_stats (
     reg_ops INTEGER NOT NULL DEFAULT 0,
     net_bytes INTEGER NOT NULL DEFAULT 0,
     access_denied INTEGER NOT NULL DEFAULT 0,
+    hard_faults INTEGER NOT NULL DEFAULT 0,
+    dns_queries INTEGER NOT NULL DEFAULT 0,
+    dns_failures INTEGER NOT NULL DEFAULT 0,
+    dns_max_ms INTEGER NOT NULL DEFAULT 0,
+    cpu_ms INTEGER NOT NULL DEFAULT 0,
+    peak_ram_bytes INTEGER NOT NULL DEFAULT 0,
+    max_handles INTEGER NOT NULL DEFAULT 0,
+    max_threads INTEGER NOT NULL DEFAULT 0,
+    crash_count INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (bucket_hour, process_name)
 );
 
@@ -129,7 +144,7 @@ impl TraceDb {
         )?;
         conn.execute_batch(SCHEMA_SQL)?;
 
-        // Idempotent v1 -> v2 column upgrades for pre-existing trace.db files.
+        // Idempotent v1 -> v2 -> v3 column upgrades for pre-existing trace.db files.
         ensure_column(conn, "launches", "reg_ops", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(conn, "launches", "access_denied", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(conn, "launches", "net_bytes", "INTEGER NOT NULL DEFAULT 0")?;
@@ -137,10 +152,24 @@ impl TraceDb {
         ensure_column(conn, "launches", "top_files", "TEXT NOT NULL DEFAULT ''")?;
         ensure_column(conn, "launches", "top_reg_keys", "TEXT NOT NULL DEFAULT ''")?;
         ensure_column(conn, "launches", "child_procs", "TEXT NOT NULL DEFAULT ''")?;
+        ensure_column(conn, "launches", "exit_status", "INTEGER")?;
+        ensure_column(conn, "launches", "hard_faults", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(conn, "launches", "dns_queries", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(conn, "launches", "dns_max_ms", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(conn, "launches", "dns_domains", "TEXT NOT NULL DEFAULT ''")?;
 
         ensure_column(conn, "hourly_stats", "reg_ops", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(conn, "hourly_stats", "net_bytes", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(conn, "hourly_stats", "access_denied", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(conn, "hourly_stats", "hard_faults", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(conn, "hourly_stats", "dns_queries", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(conn, "hourly_stats", "dns_failures", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(conn, "hourly_stats", "dns_max_ms", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(conn, "hourly_stats", "cpu_ms", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(conn, "hourly_stats", "peak_ram_bytes", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(conn, "hourly_stats", "max_handles", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(conn, "hourly_stats", "max_threads", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(conn, "hourly_stats", "crash_count", "INTEGER NOT NULL DEFAULT 0")?;
 
         Ok(())
     }
@@ -169,10 +198,12 @@ impl TraceDb {
                     started_at_ms, startup_window_ms, dll_count, slowest_dll,
                     slowest_dll_gap_ms, io_read_bytes, io_write_bytes, io_ops,
                     total_io_wait_ms, exit_at_ms, reg_ops, access_denied,
-                    net_bytes, net_hosts, top_files, top_reg_keys, child_procs
+                    net_bytes, net_hosts, top_files, top_reg_keys, child_procs,
+                    exit_status, hard_faults, dns_queries, dns_max_ms, dns_domains
                 ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
-                    ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22
+                    ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22,
+                    ?23, ?24, ?25, ?26, ?27
                 )",
             )?;
             for item in launches {
@@ -199,6 +230,11 @@ impl TraceDb {
                     item.top_files,
                     item.top_reg_keys,
                     item.child_procs,
+                    item.exit_status,
+                    item.hard_faults as i64,
+                    item.dns_queries as i64,
+                    item.dns_max_ms,
+                    item.dns_domains,
                 ])?;
             }
         }
@@ -208,8 +244,10 @@ impl TraceDb {
                 "INSERT INTO hourly_stats (
                     bucket_hour, process_name, launch_count, read_bytes,
                     write_bytes, io_ops, io_wait_ms, dll_loads,
-                    reg_ops, net_bytes, access_denied
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                    reg_ops, net_bytes, access_denied, hard_faults,
+                    dns_queries, dns_failures, dns_max_ms, cpu_ms,
+                    peak_ram_bytes, max_handles, max_threads, crash_count
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
                 ON CONFLICT(bucket_hour, process_name) DO UPDATE SET
                     launch_count = hourly_stats.launch_count + excluded.launch_count,
                     read_bytes = hourly_stats.read_bytes + excluded.read_bytes,
@@ -219,7 +257,16 @@ impl TraceDb {
                     dll_loads = hourly_stats.dll_loads + excluded.dll_loads,
                     reg_ops = hourly_stats.reg_ops + excluded.reg_ops,
                     net_bytes = hourly_stats.net_bytes + excluded.net_bytes,
-                    access_denied = hourly_stats.access_denied + excluded.access_denied",
+                    access_denied = hourly_stats.access_denied + excluded.access_denied,
+                    hard_faults = hourly_stats.hard_faults + excluded.hard_faults,
+                    dns_queries = hourly_stats.dns_queries + excluded.dns_queries,
+                    dns_failures = hourly_stats.dns_failures + excluded.dns_failures,
+                    dns_max_ms = MAX(hourly_stats.dns_max_ms, excluded.dns_max_ms),
+                    cpu_ms = hourly_stats.cpu_ms + excluded.cpu_ms,
+                    peak_ram_bytes = MAX(hourly_stats.peak_ram_bytes, excluded.peak_ram_bytes),
+                    max_handles = MAX(hourly_stats.max_handles, excluded.max_handles),
+                    max_threads = MAX(hourly_stats.max_threads, excluded.max_threads),
+                    crash_count = hourly_stats.crash_count + excluded.crash_count",
             )?;
             for item in hourly {
                 stmt.execute(params![
@@ -234,6 +281,15 @@ impl TraceDb {
                     item.reg_ops as i64,
                     item.net_bytes as i64,
                     item.access_denied as i64,
+                    item.hard_faults as i64,
+                    item.dns_queries as i64,
+                    item.dns_failures as i64,
+                    item.dns_max_ms,
+                    item.cpu_ms as i64,
+                    item.peak_ram_bytes as i64,
+                    item.max_handles as i64,
+                    item.max_threads as i64,
+                    item.crash_count as i64,
                 ])?;
             }
         }
@@ -299,7 +355,8 @@ impl TraceDb {
                     started_at_ms, startup_window_ms, dll_count, slowest_dll,
                     slowest_dll_gap_ms, io_read_bytes, io_write_bytes, io_ops,
                     total_io_wait_ms, exit_at_ms, reg_ops, access_denied,
-                    net_bytes, net_hosts, top_files, top_reg_keys, child_procs
+                    net_bytes, net_hosts, top_files, top_reg_keys, child_procs,
+                    exit_status, hard_faults, dns_queries, dns_max_ms, dns_domains
              FROM launches
              WHERE started_at_ms >= ?1
              ORDER BY startup_window_ms DESC, total_io_wait_ms DESC
@@ -331,6 +388,11 @@ impl TraceDb {
                 top_files: row.get(20)?,
                 top_reg_keys: row.get(21)?,
                 child_procs: row.get(22)?,
+                exit_status: row.get(23)?,
+                hard_faults: row.get::<_, i64>(24)? as u64,
+                dns_queries: row.get::<_, i64>(25)? as u32,
+                dns_max_ms: row.get(26)?,
+                dns_domains: row.get(27)?,
             })
         })?;
 
@@ -352,6 +414,11 @@ impl TraceDb {
             TopSort::Launches => "total_launches DESC",
             TopSort::RegOps => "total_reg DESC",
             TopSort::Network => "total_net DESC",
+            TopSort::Cpu => "total_cpu DESC",
+            TopSort::Ram => "peak_ram DESC",
+            TopSort::Handles => "peak_handles DESC",
+            TopSort::HardFaults => "total_faults DESC",
+            TopSort::Dns => "total_dns DESC, max_dns_ms DESC",
         };
 
         let sql = format!(
@@ -366,7 +433,16 @@ impl TraceDb {
                 SUM(dll_loads) AS total_dlls,
                 SUM(reg_ops) AS total_reg,
                 SUM(net_bytes) AS total_net,
-                SUM(access_denied) AS total_denied
+                SUM(access_denied) AS total_denied,
+                SUM(hard_faults) AS total_faults,
+                SUM(dns_queries) AS total_dns,
+                SUM(dns_failures) AS total_dns_fail,
+                MAX(dns_max_ms) AS max_dns_ms,
+                SUM(cpu_ms) AS total_cpu,
+                MAX(peak_ram_bytes) AS peak_ram,
+                MAX(max_handles) AS peak_handles,
+                MAX(max_threads) AS peak_threads,
+                SUM(crash_count) AS total_crashes
              FROM hourly_stats
              WHERE bucket_hour >= ?1
              GROUP BY process_name
@@ -388,6 +464,49 @@ impl TraceDb {
                 reg_ops: row.get::<_, i64>(8)? as u64,
                 net_bytes: row.get::<_, i64>(9)? as u64,
                 access_denied: row.get::<_, i64>(10)? as u64,
+                hard_faults: row.get::<_, i64>(11)? as u64,
+                dns_queries: row.get::<_, i64>(12)? as u64,
+                dns_failures: row.get::<_, i64>(13)? as u64,
+                dns_max_ms: row.get(14)?,
+                cpu_ms: row.get::<_, i64>(15)? as u64,
+                peak_ram_bytes: row.get::<_, i64>(16)? as u64,
+                max_handles: row.get::<_, i64>(17)? as u32,
+                max_threads: row.get::<_, i64>(18)? as u32,
+                crash_count: row.get::<_, i64>(19)? as u64,
+            })
+        })?;
+
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    /// Finds repeatedly spawned processes (`>= min_count`) grouped by `(process_name, parent_pid, command_line)`.
+    pub fn query_spawn_storms(
+        &self,
+        since_ms: i64,
+        min_count: u64,
+    ) -> Result<Vec<SpawnStormRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT process_name, parent_pid, command_line,
+                    COUNT(*) AS cnt,
+                    SUM(reg_ops) AS total_reg,
+                    SUM(io_write_bytes) AS total_write
+             FROM launches
+             WHERE started_at_ms >= ?1
+             GROUP BY process_name, parent_pid, command_line
+             HAVING cnt >= ?2
+             ORDER BY cnt DESC, total_write DESC
+             LIMIT 20",
+        )?;
+
+        let rows = stmt.query_map(params![since_ms, min_count as i64], |row| {
+            Ok(SpawnStormRow {
+                process_name: row.get(0)?,
+                parent_pid: row.get::<_, i64>(1)? as u32,
+                command_line: row.get(2)?,
+                count: row.get::<_, i64>(3)? as u64,
+                total_reg_ops: row.get::<_, i64>(4)? as u64,
+                total_write_bytes: row.get::<_, i64>(5)? as u64,
             })
         })?;
 
@@ -532,6 +651,15 @@ impl TraceDb {
             db_size_bytes,
         })
     }
+
+    /// Checkpoints WAL and runs `VACUUM` to reclaim disk space, returning `(before, after)` bytes.
+    pub fn compact_db(&self) -> Result<(u64, u64)> {
+        let before = fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        self.conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
+        let after = fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        Ok((before, after))
+    }
 }
 
 fn ensure_column(conn: &Connection, table: &str, column: &str, ddl: &str) -> Result<()> {
@@ -579,6 +707,11 @@ mod tests {
             top_files: "desktop.ini (3)".to_string(),
             top_reg_keys: r"HKLM\...\Policies (5)".to_string(),
             child_procs: "cmd.exe(2000)".to_string(),
+            exit_status: Some(0),
+            hard_faults: 3,
+            dns_queries: 2,
+            dns_max_ms: 45,
+            dns_domains: "example.com".to_string(),
         }
     }
 
@@ -609,6 +742,15 @@ mod tests {
             reg_ops: 50,
             net_bytes: 2048,
             access_denied: 3,
+            hard_faults: 4,
+            dns_queries: 5,
+            dns_failures: 1,
+            dns_max_ms: 120,
+            cpu_ms: 500,
+            peak_ram_bytes: 128 * 1024 * 1024,
+            max_handles: 300,
+            max_threads: 16,
+            crash_count: 1,
         }];
         let spikes = vec![SpikeSnapshot {
             id: 0,
@@ -632,6 +774,14 @@ mod tests {
         assert_eq!(top[0].reg_ops, 100);
         assert_eq!(top[0].net_bytes, 4096);
         assert_eq!(top[0].access_denied, 6);
+        assert_eq!(top[0].hard_faults, 8);
+        assert_eq!(top[0].dns_queries, 10);
+        assert_eq!(top[0].dns_failures, 2);
+        assert_eq!(top[0].dns_max_ms, 120);
+        assert_eq!(top[0].cpu_ms, 1000);
+        assert_eq!(top[0].peak_ram_bytes, 128 * 1024 * 1024);
+        assert_eq!(top[0].max_handles, 300);
+        assert_eq!(top[0].crash_count, 2);
 
         let slowest = db.query_slowest_launches(0, 5).unwrap();
         assert_eq!(slowest.len(), 2);
@@ -695,12 +845,14 @@ mod tests {
             .unwrap();
         }
 
-        let db = TraceDb::open(&dir).expect("migrate v1 -> v2");
+        let db = TraceDb::open(&dir).expect("migrate v1 -> v3");
         let rows = db.query_slowest_launches(0, 10).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].process_name, "explorer.exe");
         assert_eq!(rows[0].reg_ops, 0);
         assert_eq!(rows[0].net_hosts, "");
+        assert_eq!(rows[0].hard_faults, 0);
+        assert_eq!(rows[0].dns_queries, 0);
 
         drop(db);
         let _ = fs::remove_dir_all(dir.parent().unwrap());

@@ -109,21 +109,34 @@ pub fn print_top(rows: &[HourlyProcessStat], hours: u32) {
         return;
     }
     println!(
-        "{:<22} {:>7} {:>9} {:>9} {:>9} {:>8} {:>7} {:>9} {:>6}",
-        "Process", "Launch", "Read", "Write", "I/O Wait", "RegOps", "Net", "Denied", "DLLs"
+        "{:<19} {:>6} {:>8} {:>8} {:>8} {:>7} {:>7} {:>7} {:>6} {:>8} {:>5} {:>4}",
+        "Process", "Launch", "Read", "Write", "I/O Wait", "CPU", "PeakRAM", "RegOps", "Net", "DNS", "Fault", "Fail"
     );
     for r in rows {
+        let ram_str = if r.peak_ram_bytes > 0 {
+            format_bytes(r.peak_ram_bytes)
+        } else {
+            "-".to_string()
+        };
+        let cpu_str = if r.cpu_ms > 0 {
+            format_ms(r.cpu_ms as i64)
+        } else {
+            "-".to_string()
+        };
         println!(
-            "{:<22} {:>7} {:>9} {:>9} {:>9} {:>8} {:>7} {:>9} {:>6}",
-            truncate(&r.process_name, 22),
+            "{:<19} {:>6} {:>8} {:>8} {:>8} {:>7} {:>7} {:>7} {:>6} {:>8} {:>5} {:>4}",
+            truncate(&r.process_name, 19),
             r.launch_count,
             format_bytes(r.read_bytes),
             format_bytes(r.write_bytes),
             format_ms(r.io_wait_ms),
+            cpu_str,
+            ram_str,
             r.reg_ops,
             format_bytes(r.net_bytes),
-            r.access_denied,
-            r.dll_loads
+            r.dns_queries,
+            r.hard_faults,
+            r.crash_count
         );
     }
 }
@@ -235,6 +248,20 @@ pub fn print_single_launch(l: &LaunchSummary) {
         println!("├─ Network      : {} ({hosts})", format_bytes(l.net_bytes));
     } else {
         println!("├─ Network      : 0 B");
+    }
+    if l.dns_queries > 0 || !l.dns_domains.is_empty() {
+        println!(
+            "├─ DNS queries  : {} (max {}, domains: {})",
+            l.dns_queries,
+            format_ms(l.dns_max_ms),
+            l.dns_domains
+        );
+    }
+    if l.hard_faults > 0 {
+        println!("├─ Hard faults  : {}", l.hard_faults);
+    }
+    if let Some(code) = l.exit_status {
+        println!("├─ Exit code    : {code}");
     }
     if !l.child_procs.is_empty() {
         println!("├─ Spawned child: {}", l.child_procs);

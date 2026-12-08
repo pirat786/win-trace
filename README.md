@@ -4,7 +4,8 @@ Kernel-level Windows ETW profiler, 24/7 background telemetry daemon, and SQLite 
 
 ## Features
 
-- **24/7 Background Daemon (`daemon`)**: Subscribes to Windows kernel ETW (`Process`, `Thread`, `ImageLoad`, `DiskIo`, `FileIo`, `Registry`, `TcpIp`) with `EVENT_TRACE_SYSTEM_LOGGER_MODE` and `TID -> PID` DPC attribution, aggregates hourly process stats in RAM, tracks per-launch startup bursts, slowest DLL gaps, top files/registry keys, `STATUS_ACCESS_DENIED` failures, network endpoints, and spawned children, and keeps a 30-second in-memory Flight Recorder ring buffer that only flushes raw events to SQLite when a latency spike occurs.
+- **24/7 Background Daemon (`daemon`)**: Subscribes to Windows kernel ETW (`Process`, `Thread`, `ImageLoad`, `DiskIo`, `FileIo`, `Registry`, `TcpIp`, `HardPageFault`), a companion `Microsoft-Windows-DNS-Client` ETW session (domains + latency), and a 5-second `ProcessSampler` (CPU, RAM, handles, threads). Tracks startup bursts, slowest DLL gaps, top files/registry keys, `STATUS_ACCESS_DENIED`, network endpoints, DNS stalls, non-zero exits, and spawned children, while keeping a 30-second in-memory Flight Recorder ring buffer that saves up to 500 PID-scoped events per spike.
+- **Automated Diagnostics (`advise`)**: Scans the collected SQLite database to surface spawn loops, registry spam, slow DLLs, DNS stalls, I/O & hard page-fault pressure, memory/handle bloat, and crashes.
 - **Targeted Launch Tracing (`trace`)**: Measures startup timing, loaded DLL count, slowest DLL stall gap, File/Disk I/O wait, top files/registry keys, permission denials, network endpoints, and child processes (use `--include-existing` to attach to already-running instances like the main `explorer.exe` shell).
 - **A/B Optimization Diff (`diff`)**: Compare startup times and I/O wait before/after system tweaks using `--tag`.
 - **Perfetto Export (`export`)**: Exports any captured spike snapshot to Chrome Trace / Perfetto JSON (`https://ui.perfetto.dev`).
@@ -35,6 +36,8 @@ cargo build --release
 
 # From any normal PowerShell (no Admin needed):
 .\target\release\win-trace.exe report --hours 24
+.\target\release\win-trace.exe advise --hours 24
+.\target\release\win-trace.exe top --sort cpu --hours 24
 .\target\release\win-trace.exe top --sort io-wait --hours 24
 .\target\release\win-trace.exe spikes --hours 24
 .\target\release\win-trace.exe diff before after

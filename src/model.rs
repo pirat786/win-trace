@@ -82,6 +82,27 @@ pub enum RawKernelEvent {
         remote_addr: String,
         bytes: u64,
     },
+    HardPageFault {
+        ts_us: i64,
+        pid: u32,
+        bytes: u64,
+    },
+    DnsQuery {
+        ts_us: i64,
+        dur_us: u64,
+        pid: u32,
+        domain: String,
+        status: u32,
+    },
+    ProcessSample {
+        ts_us: i64,
+        pid: u32,
+        process_name: String,
+        cpu_ms: u64,
+        ram_bytes: u64,
+        handle_count: u32,
+        thread_count: u32,
+    },
 }
 
 /// Lightweight serializable event stored in the Flight Recorder ring buffer.
@@ -121,6 +142,11 @@ pub struct LaunchSummary {
     pub top_files: String,
     pub top_reg_keys: String,
     pub child_procs: String,
+    pub exit_status: Option<i32>,
+    pub hard_faults: u64,
+    pub dns_queries: u32,
+    pub dns_max_ms: i64,
+    pub dns_domains: String,
 }
 
 /// Hourly rolled-up kernel I/O and launch metrics per process name.
@@ -137,6 +163,15 @@ pub struct HourlyProcessStat {
     pub reg_ops: u64,
     pub net_bytes: u64,
     pub access_denied: u64,
+    pub hard_faults: u64,
+    pub dns_queries: u64,
+    pub dns_failures: u64,
+    pub dns_max_ms: i64,
+    pub cpu_ms: u64,
+    pub peak_ram_bytes: u64,
+    pub max_handles: u32,
+    pub max_threads: u32,
+    pub crash_count: u64,
 }
 
 /// Captured Flight Recorder snapshot triggered by a latency spike.
@@ -175,6 +210,17 @@ pub struct DbOverview {
     pub db_size_bytes: u64,
 }
 
+/// Row returned by `query_spawn_storms` for automated diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpawnStormRow {
+    pub process_name: String,
+    pub parent_pid: u32,
+    pub command_line: String,
+    pub count: u64,
+    pub total_reg_ops: u64,
+    pub total_write_bytes: u64,
+}
+
 /// Sort metric for `win-trace top`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TopSort {
@@ -184,4 +230,9 @@ pub enum TopSort {
     Launches,
     RegOps,
     Network,
+    Cpu,
+    Ram,
+    Handles,
+    HardFaults,
+    Dns,
 }

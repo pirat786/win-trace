@@ -7,6 +7,7 @@ use std::process::Command;
 use anyhow::{Context, Result};
 use chrono::Utc;
 
+use crate::advisor;
 use crate::aggregator::build_perfetto_json;
 use crate::autostart;
 use crate::db::TraceDb;
@@ -43,10 +44,11 @@ pub fn run_interactive_menu(db_path: &Path) -> Result<()> {
         println!("  7) Показать топ процессов (I/O, реестр, сеть)");
         println!("  8) Показать пойманные фризы (spikes)");
         println!("  9) Остановить фоновый сборщик и убрать автозапуск");
+        println!(" 10) Авто-диагноз проблем и советы (advise)");
         println!("  0) Выход");
         println!();
 
-        let choice = prompt_line("Выберите пункт [0-9]: ")?;
+        let choice = prompt_line("Выберите пункт [0-10]: ")?;
         match choice.as_str() {
             "0" => {
                 println!("Выход.");
@@ -93,9 +95,14 @@ pub fn run_interactive_menu(db_path: &Path) -> Result<()> {
                 }
             }
             "9" => stop_background_and_autostart(),
+            "10" => {
+                if let Err(err) = show_advice_24h(db_path) {
+                    eprintln!("Ошибка анализа: {err:#}");
+                }
+            }
             "" => continue,
             _ => {
-                println!("Неизвестный пункт: '{choice}'. Введите цифру от 0 до 9.");
+                println!("Неизвестный пункт: '{choice}'. Введите цифру от 0 до 10.");
                 continue;
             }
         }
@@ -158,14 +165,28 @@ fn show_report_24h(db_path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn show_advice_24h(db_path: &Path) -> Result<()> {
+    let db = TraceDb::open(db_path)?;
+    let items = advisor::analyze(&db, 24)?;
+    advisor::print_advice(&items, 24);
+    Ok(())
+}
+
 fn show_top_menu(db_path: &Path) -> Result<()> {
-    println!("Сортировка: 1=I/O wait, 2=Диск (байты), 3=Реестр, 4=Сеть");
+    println!(
+        "Сортировка: 1=I/O wait, 2=Диск, 3=Реестр, 4=Сеть, 5=CPU, 6=RAM, 7=Хендлы, 8=PageFaults, 9=DNS"
+    );
     let sort_raw = prompt_line("Выберите сортировку [1]: ")?;
     let sort = match sort_raw.as_str() {
         "" | "1" => TopSort::IoWait,
         "2" => TopSort::Bytes,
         "3" => TopSort::RegOps,
         "4" => TopSort::Network,
+        "5" => TopSort::Cpu,
+        "6" => TopSort::Ram,
+        "7" => TopSort::Handles,
+        "8" => TopSort::HardFaults,
+        "9" => TopSort::Dns,
         _ => {
             println!("Использую сортировку по умолчанию (I/O wait).");
             TopSort::IoWait

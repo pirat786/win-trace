@@ -1,3 +1,4 @@
+mod advisor;
 mod aggregator;
 mod autostart;
 mod db;
@@ -5,6 +6,7 @@ mod etw;
 mod menu;
 mod model;
 mod report;
+mod sampler;
 
 use std::collections::HashSet;
 use std::fs;
@@ -23,6 +25,7 @@ use crate::aggregator::{basename, build_perfetto_json, Aggregator, AggregatorCon
 use crate::db::{default_db_path, TraceDb};
 use crate::etw::{is_elevated, EtwSession};
 use crate::model::{RawKernelEvent, TopSort};
+use crate::sampler::ProcessSampler;
 
 static STOP_FLAG: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 
@@ -148,6 +151,14 @@ enum Commands {
     InstallTask,
     /// Remove the Windows Task Scheduler logon task
     UninstallTask,
+    /// Checkpoint WAL and VACUUM the SQLite database to reclaim disk space
+    Compact,
+    /// Analyze collected telemetry and print actionable optimization advice
+    Advise {
+        /// Lookback window in hours
+        #[arg(long, default_value_t = 24)]
+        hours: u32,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -158,6 +169,11 @@ enum SortArg {
     Launches,
     RegOps,
     Network,
+    Cpu,
+    Ram,
+    Handles,
+    HardFaults,
+    Dns,
 }
 
 impl From<SortArg> for TopSort {
@@ -169,6 +185,11 @@ impl From<SortArg> for TopSort {
             SortArg::Launches => TopSort::Launches,
             SortArg::RegOps => TopSort::RegOps,
             SortArg::Network => TopSort::Network,
+            SortArg::Cpu => TopSort::Cpu,
+            SortArg::Ram => TopSort::Ram,
+            SortArg::Handles => TopSort::Handles,
+            SortArg::HardFaults => TopSort::HardFaults,
+            SortArg::Dns => TopSort::Dns,
         }
     }
 }
@@ -269,6 +290,23 @@ fn run() -> Result<()> {
         }
         Commands::InstallTask => autostart::install_task(Some(&db_path)),
         Commands::UninstallTask => autostart::uninstall_task(),
+        Commands::Compact => {
+            let db = TraceDb::open(&db_path)?;
+            let (before, after) = db.compact_db()?;
+            println!(
+                "Compacted {}: {} -> {}",
+                db.path().display(),
+                report::format_bytes(before),
+                report::format_bytes(after)
+            );
+            Ok(())
+        }
+        Commands::Advise { hours } => {
+            let db = TraceDb::open(&db_path)?;
+            let items = advisor::analyze(&db, hours)?;
+            advisor::print_advice(&items, hours);
+            Ok(())
+        }
     }
 }
 
@@ -328,7 +366,10 @@ pub(crate) fn cmd_daemon(
     let start_instant = Instant::now();
     let max_duration = duration_sec.map(Duration::from_secs);
     let flush_interval = Duration::from_secs(flush_sec.max(1));
+    let sample_interval = Duration::from_secs(5);
     let mut last_flush = Instant::now();
+    let mut last_sample = Instant::now() - sample_interval;
+    let mut sampler = ProcessSampler::new();
 
     while !stop_flag.load(Ordering::SeqCst) {
         if let Some(limit) = max_duration {
@@ -350,6 +391,14 @@ pub(crate) fn cmd_daemon(
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
+        }
+
+        if last_sample.elapsed() >= sample_interval {
+            let now_us = Utc::now().timestamp_micros();
+            for sample_ev in sampler.sample_all(now_us) {
+                agg.ingest(sample_ev);
+            }
+            last_sample = Instant::now();
         }
 
         if last_flush.elapsed() >= flush_interval {
@@ -509,7 +558,10 @@ fn ingest_filtered(
         | RawKernelEvent::FileIo { pid, .. }
         | RawKernelEvent::DiskIo { pid, .. }
         | RawKernelEvent::Registry { pid, .. }
-        | RawKernelEvent::Network { pid, .. } => watched_pids.contains(pid),
+        | RawKernelEvent::Network { pid, .. }
+        | RawKernelEvent::HardPageFault { pid, .. }
+        | RawKernelEvent::DnsQuery { pid, .. }
+        | RawKernelEvent::ProcessSample { pid, .. } => watched_pids.contains(pid),
     };
 
     if keep {

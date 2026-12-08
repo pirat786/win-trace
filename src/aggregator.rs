@@ -8,6 +8,7 @@ use crate::model::{
 };
 
 const SPIKE_COOLDOWN_MS: i64 = 15_000;
+const MAX_SPIKE_EVENTS: usize = 500;
 pub const STATUS_ACCESS_DENIED: u32 = 0xC000_0022;
 
 /// Tuning knobs for in-memory aggregation and Flight Recorder spike capture.
@@ -73,6 +74,11 @@ struct ActiveProcess {
     reg_hits: HashMap<String, u32>,
     net_hosts: HashSet<String>,
     child_procs: Vec<String>,
+    exit_status: Option<i32>,
+    hard_faults: u64,
+    dns_queries: u32,
+    dns_max_us: u64,
+    dns_domains: HashSet<String>,
 }
 
 impl ActiveProcess {
@@ -107,6 +113,11 @@ impl ActiveProcess {
             reg_hits: HashMap::new(),
             net_hosts: HashSet::new(),
             child_procs: Vec::new(),
+            exit_status: None,
+            hard_faults: 0,
+            dns_queries: 0,
+            dns_max_us: 0,
+            dns_domains: HashSet::new(),
         }
     }
 
@@ -152,9 +163,17 @@ impl ActiveProcess {
         }
     }
 
+    fn record_dns_domain(&mut self, domain: &str) {
+        if !domain.is_empty() && self.dns_domains.len() < 16 {
+            self.dns_domains.insert(domain.to_string());
+        }
+    }
+
     fn to_summary(&self, session_tag: Option<String>) -> LaunchSummary {
         let mut hosts: Vec<&str> = self.net_hosts.iter().map(String::as_str).collect();
         hosts.sort_unstable();
+        let mut domains: Vec<&str> = self.dns_domains.iter().map(String::as_str).collect();
+        domains.sort_unstable();
 
         LaunchSummary {
             id: 0,
@@ -180,6 +199,11 @@ impl ActiveProcess {
             top_files: format_top_counts(&self.file_hits, 5),
             top_reg_keys: format_top_counts(&self.reg_hits, 5),
             child_procs: self.child_procs.join(", "),
+            exit_status: self.exit_status,
+            hard_faults: self.hard_faults,
+            dns_queries: self.dns_queries,
+            dns_max_ms: (self.dns_max_us / 1_000) as i64,
+            dns_domains: domains.join(", "),
         }
     }
 }
@@ -266,7 +290,7 @@ impl Aggregator {
             RawKernelEvent::ProcessEnd {
                 ts_us,
                 pid,
-                exit_status: _,
+                exit_status,
             } => {
                 let proc_name = self.resolve_proc_name(pid);
                 self.push_ring(CompactEvent {
@@ -274,12 +298,18 @@ impl Aggregator {
                     dur_us: 500,
                     pid,
                     cat: "process".to_string(),
-                    name: format!("exit:{proc_name}"),
+                    name: format!("exit:{proc_name}({exit_status})"),
                     bytes: 0,
                 });
 
+                if exit_status != 0 {
+                    let entry = self.hourly_entry(ts_us, &proc_name);
+                    entry.crash_count += 1;
+                }
+
                 if let Some(active) = self.active_processes.get_mut(&pid) {
                     active.exit_at_us = Some(ts_us);
+                    active.exit_status = Some(exit_status);
                 }
             }
             RawKernelEvent::ImageLoad {
@@ -559,6 +589,105 @@ impl Aggregator {
                     }
                 }
             }
+            RawKernelEvent::HardPageFault { ts_us, pid, bytes } => {
+                let proc_name = self.resolve_proc_name(pid);
+                self.push_ring(CompactEvent {
+                    ts_us,
+                    dur_us: 500,
+                    pid,
+                    cat: "page_fault".to_string(),
+                    name: format!("hard_fault:{proc_name}"),
+                    bytes,
+                });
+
+                let entry = self.hourly_entry(ts_us, &proc_name);
+                entry.hard_faults += 1;
+
+                let window_us = (self.config.startup_window_ms as i64) * 1_000;
+                if let Some(active) = self.active_processes.get_mut(&pid) {
+                    if ts_us >= active.started_at_us
+                        && ts_us - active.started_at_us <= window_us
+                    {
+                        active.hard_faults += 1;
+                    }
+                }
+            }
+            RawKernelEvent::DnsQuery {
+                ts_us,
+                dur_us,
+                pid,
+                domain,
+                status,
+            } => {
+                let proc_name = self.resolve_proc_name(pid);
+                let dur_ms = (dur_us / 1_000) as i64;
+                self.push_ring(CompactEvent {
+                    ts_us,
+                    dur_us,
+                    pid,
+                    cat: "dns".to_string(),
+                    name: if status == 0 {
+                        domain.clone()
+                    } else {
+                        format!("{domain} (err:{status})")
+                    },
+                    bytes: 0,
+                });
+
+                let entry = self.hourly_entry(ts_us, &proc_name);
+                entry.dns_queries += 1;
+                if status != 0 {
+                    entry.dns_failures += 1;
+                }
+                if dur_ms > entry.dns_max_ms {
+                    entry.dns_max_ms = dur_ms;
+                }
+
+                let window_us = (self.config.startup_window_ms as i64) * 1_000;
+                if let Some(active) = self.active_processes.get_mut(&pid) {
+                    if ts_us >= active.started_at_us
+                        && ts_us - active.started_at_us <= window_us
+                    {
+                        active.dns_queries += 1;
+                        if dur_us > active.dns_max_us {
+                            active.dns_max_us = dur_us;
+                        }
+                        active.record_dns_domain(&domain);
+                        if ts_us > active.last_startup_activity_us {
+                            active.last_startup_activity_us = ts_us;
+                        }
+                    }
+                }
+
+                if dur_us >= 200_000 {
+                    self.maybe_capture_spike(
+                        ts_us / 1_000,
+                        "slow_dns",
+                        pid,
+                        &proc_name,
+                        dur_ms,
+                        format!("{proc_name} DNS query '{domain}' took {dur_ms} ms (status {status})"),
+                    );
+                }
+            }
+            RawKernelEvent::ProcessSample {
+                ts_us,
+                pid,
+                process_name,
+                cpu_ms,
+                ram_bytes,
+                handle_count,
+                thread_count,
+            } => {
+                let proc_name = normalize_proc_name(&process_name, pid);
+                self.pid_names.entry(pid).or_insert_with(|| proc_name.clone());
+
+                let entry = self.hourly_entry(ts_us, &proc_name);
+                entry.cpu_ms += cpu_ms;
+                entry.peak_ram_bytes = entry.peak_ram_bytes.max(ram_bytes);
+                entry.max_handles = entry.max_handles.max(handle_count);
+                entry.max_threads = entry.max_threads.max(thread_count);
+            }
         }
     }
 
@@ -662,6 +791,15 @@ impl Aggregator {
             reg_ops: 0,
             net_bytes: 0,
             access_denied: 0,
+            hard_faults: 0,
+            dns_queries: 0,
+            dns_failures: 0,
+            dns_max_ms: 0,
+            cpu_ms: 0,
+            peak_ram_bytes: 0,
+            max_handles: 0,
+            max_threads: 0,
+            crash_count: 0,
         })
     }
 
@@ -703,9 +841,35 @@ impl Aggregator {
                 .retain(|_, &mut t| detected_at_ms - t < SPIKE_COOLDOWN_MS * 4);
         }
 
-        let snapshot_events: Vec<&CompactEvent> = self.flight_recorder.iter().collect();
+        let detected_at_us = detected_at_ms * 1_000;
+
+        let mut pid_events: Vec<&CompactEvent> = self
+            .flight_recorder
+            .iter()
+            .filter(|ev| ev.pid == pid)
+            .collect();
+
+        if pid_events.len() > MAX_SPIKE_EVENTS {
+            let start_idx = pid_events.len() - MAX_SPIKE_EVENTS;
+            pid_events.drain(..start_idx);
+        } else if pid_events.len() < 10 {
+            let ctx_start = detected_at_us - 1_000_000;
+            let ctx_end = detected_at_us + 1_000_000;
+            let mut ctx_events: Vec<&CompactEvent> = self
+                .flight_recorder
+                .iter()
+                .filter(|ev| ev.pid != pid && ev.ts_us >= ctx_start && ev.ts_us <= ctx_end)
+                .collect();
+            if ctx_events.len() > 100 {
+                let start_idx = ctx_events.len() - 100;
+                ctx_events.drain(..start_idx);
+            }
+            pid_events.extend(ctx_events);
+            pid_events.sort_by_key(|ev| ev.ts_us);
+        }
+
         let events_json =
-            serde_json::to_string(&snapshot_events).unwrap_or_else(|_| "[]".to_string());
+            serde_json::to_string(&pid_events).unwrap_or_else(|_| "[]".to_string());
 
         self.pending_spikes.push(SpikeSnapshot {
             id: 0,
@@ -973,5 +1137,119 @@ mod tests {
         assert_eq!(agg.ring_len(), 1);
         let batch = agg.drain_ready((t0 / 1_000) + 41_000, true);
         assert_eq!(batch.spikes.len(), 2);
+    }
+
+    #[test]
+    fn spike_snapshot_filters_unrelated_pids_and_caps_at_500() {
+        let mut agg = Aggregator::new(AggregatorConfig {
+            slow_io_ms: 50,
+            ring_window_secs: 30,
+            ring_max_events: 5_000,
+            ..Default::default()
+        });
+
+        let t0 = 1_700_000_000_000_000i64;
+        // 700 events for target PID 111, plus 300 noise events for unrelated PID 999.
+        for i in 0..700i64 {
+            agg.ingest(RawKernelEvent::FileIo {
+                ts_us: t0 + i * 1_000,
+                dur_us: 1_000,
+                pid: 111,
+                op: FileIoOp::Read,
+                bytes: 512,
+                nt_status: 0,
+                path: r"C:\test\a.bin".to_string(),
+            });
+        }
+        for i in 0..300i64 {
+            agg.ingest(RawKernelEvent::FileIo {
+                ts_us: t0 + i * 1_000,
+                dur_us: 1_000,
+                pid: 999,
+                op: FileIoOp::Write,
+                bytes: 256,
+                nt_status: 0,
+                path: r"C:\noise\b.bin".to_string(),
+            });
+        }
+
+        // Trigger slow I/O spike for PID 111.
+        agg.ingest(RawKernelEvent::DiskIo {
+            ts_us: t0 + 800_000,
+            dur_us: 120_000,
+            pid: 111,
+            is_write: false,
+            bytes: 4096,
+            disk_number: 0,
+        });
+
+        let batch = agg.drain_ready((t0 / 1_000) + 1_000, true);
+        assert_eq!(batch.spikes.len(), 1);
+        let stored: Vec<CompactEvent> =
+            serde_json::from_str(&batch.spikes[0].events_json).unwrap();
+        assert_eq!(stored.len(), MAX_SPIKE_EVENTS);
+        assert!(stored.iter().all(|e| e.pid == 111));
+    }
+
+    #[test]
+    fn hard_faults_dns_samples_and_crashes_are_aggregated() {
+        let mut agg = Aggregator::new(AggregatorConfig::default());
+        let t0 = 1_700_000_000_000_000i64;
+
+        agg.ingest(RawKernelEvent::ProcessStart {
+            ts_us: t0,
+            pid: 500,
+            parent_pid: 1,
+            image_name: "app.exe".to_string(),
+            command_line: "app.exe".to_string(),
+        });
+        agg.ingest(RawKernelEvent::HardPageFault {
+            ts_us: t0 + 10_000,
+            pid: 500,
+            bytes: 4096,
+        });
+        agg.ingest(RawKernelEvent::DnsQuery {
+            ts_us: t0 + 20_000,
+            dur_us: 350_000,
+            pid: 500,
+            domain: "telemetry.example.com".to_string(),
+            status: 9003,
+        });
+        agg.ingest(RawKernelEvent::ProcessSample {
+            ts_us: t0 + 30_000,
+            pid: 500,
+            process_name: "app.exe".to_string(),
+            cpu_ms: 420,
+            ram_bytes: 256 * 1024 * 1024,
+            handle_count: 150,
+            thread_count: 12,
+        });
+        agg.ingest(RawKernelEvent::ProcessEnd {
+            ts_us: t0 + 100_000,
+            pid: 500,
+            exit_status: -1073741819,
+        });
+
+        let batch = agg.drain_ready((t0 / 1_000) + 500, true);
+        assert_eq!(batch.launches.len(), 1);
+        let l = &batch.launches[0];
+        assert_eq!(l.hard_faults, 1);
+        assert_eq!(l.dns_queries, 1);
+        assert_eq!(l.dns_max_ms, 350);
+        assert_eq!(l.dns_domains, "telemetry.example.com");
+        assert_eq!(l.exit_status, Some(-1073741819));
+
+        let stat = batch.hourly.iter().find(|h| h.process_name == "app.exe").unwrap();
+        assert_eq!(stat.hard_faults, 1);
+        assert_eq!(stat.dns_queries, 1);
+        assert_eq!(stat.dns_failures, 1);
+        assert_eq!(stat.dns_max_ms, 350);
+        assert_eq!(stat.cpu_ms, 420);
+        assert_eq!(stat.peak_ram_bytes, 256 * 1024 * 1024);
+        assert_eq!(stat.max_handles, 150);
+        assert_eq!(stat.max_threads, 12);
+        assert_eq!(stat.crash_count, 1);
+
+        assert!(batch.spikes.iter().any(|s| s.kind == "slow_dns"));
     }
 }

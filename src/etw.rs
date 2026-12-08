@@ -26,9 +26,10 @@ use windows::Win32::System::Diagnostics::Etw::{
     EVENT_TRACE_REAL_TIME_MODE, EVENT_TRACE_SYSTEM_LOGGER_MODE, PROCESSTRACE_HANDLE,
     PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME, PROPERTY_DATA_DESCRIPTOR,
     SYSTEM_IO_KW_DISK, SYSTEM_IO_KW_FILE, SYSTEM_IO_KW_FILENAME, SYSTEM_IO_KW_NETWORK,
-    SYSTEM_PROCESS_KW_GENERAL, SYSTEM_PROCESS_KW_LOADER, SYSTEM_PROCESS_KW_THREAD,
-    SYSTEM_REGISTRY_KW_GENERAL, SystemIoProviderGuid, SystemProcessProviderGuid,
-    SystemRegistryProviderGuid, TRACE_LEVEL_INFORMATION, WNODE_FLAG_TRACED_GUID,
+    SYSTEM_MEMORY_KW_HARD_FAULTS, SYSTEM_PROCESS_KW_GENERAL, SYSTEM_PROCESS_KW_LOADER,
+    SYSTEM_PROCESS_KW_THREAD, SYSTEM_REGISTRY_KW_GENERAL, SystemIoProviderGuid,
+    SystemMemoryProviderGuid, SystemProcessProviderGuid, SystemRegistryProviderGuid,
+    TRACE_LEVEL_INFORMATION, WNODE_FLAG_TRACED_GUID,
 };
 use windows::Win32::System::Performance::QueryPerformanceFrequency;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -36,16 +37,20 @@ use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use crate::model::{FileIoOp, RawKernelEvent};
 
 const SESSION_NAME: &str = "WinTraceKernelSession";
+const DNS_SESSION_NAME: &str = "WinTraceDnsSession";
+const DNS_SESSION_GUID: GUID = GUID::from_u128(0x7f3b9a10_4c1d_4e2b_9f1a_001122334455);
 const FILETIME_UNIX_EPOCH_DIFF_100NS: i64 = 116_444_736_000_000_000;
 
 // Kernel ETW provider GUIDs (NT Kernel Logger / SystemTraceProvider).
 const GUID_PROCESS: GUID = GUID::from_u128(0x3d6fa8d0_fe05_11d0_9dda_00c04fd7ba7c);
 const GUID_THREAD: GUID = GUID::from_u128(0x3d6fa8d1_fe05_11d0_9dda_00c04fd7ba7c);
+const GUID_PAGE_FAULT: GUID = GUID::from_u128(0x3d6fa8d3_fe05_11d0_9dda_00c04fd7ba7c);
 const GUID_IMAGE_LOAD: GUID = GUID::from_u128(0x2cb15d1d_5fc1_11d2_abe1_00a0c911f518);
 const GUID_DISK_IO: GUID = GUID::from_u128(0x3d6fa8d4_fe05_11d0_9dda_00c04fd7ba7c);
 const GUID_FILE_IO: GUID = GUID::from_u128(0x90cbdc39_4a3e_11d1_84f4_0000f80464e3);
 const GUID_REGISTRY: GUID = GUID::from_u128(0xae53722e_c863_11d2_8659_00c04fa321a1);
 const GUID_TCPIP: GUID = GUID::from_u128(0x9a280ac0_c8e0_11d1_84e2_00c04fb998a2);
+const GUID_DNS_CLIENT: GUID = GUID::from_u128(0x1c95126e_7eea_49a9_a3fe_a378b03ddb4d);
 
 /// Checks whether the current process has Administrator privileges required for kernel ETW.
 pub fn is_elevated() -> bool {
@@ -92,9 +97,11 @@ pub fn relaunch_as_admin() -> Result<()> {
     Ok(())
 }
 
-/// Stops any active `WinTraceKernelSession` (used to shut down a background daemon).
+/// Stops any active `WinTraceKernelSession` and `WinTraceDnsSession`.
 pub fn stop_background_session() -> bool {
-    stop_named_session(SESSION_NAME) == ERROR_SUCCESS
+    let kernel_stopped = stop_named_session(SESSION_NAME, true) == ERROR_SUCCESS;
+    let dns_stopped = stop_named_session(DNS_SESSION_NAME, false) == ERROR_SUCCESS;
+    kernel_stopped || dns_stopped
 }
 
 /// Converts a Windows FILETIME (100ns intervals since 1601-01-01 UTC) to Unix microseconds.
@@ -122,6 +129,7 @@ struct CallbackContext {
     tid_to_pid: HashMap<u32, u32>,
     file_names: HashMap<u64, String>,
     pending_file_io: HashMap<u64, PendingFileIo>,
+    pending_dns: HashMap<(u32, String), i64>,
 }
 
 impl CallbackContext {
@@ -146,6 +154,9 @@ impl CallbackContext {
         if self.pending_file_io.len() > 20_000 {
             self.pending_file_io.clear();
         }
+        if self.pending_dns.len() > 4_096 {
+            self.pending_dns.clear();
+        }
     }
 }
 
@@ -162,17 +173,21 @@ pub(crate) fn resolve_pid_from_map(
     }
 }
 
-/// Active real-time kernel ETW session and consumer thread.
+/// Active real-time kernel ETW session and optional DNS companion session.
 pub struct EtwSession {
     session_handle: CONTROLTRACE_HANDLE,
     trace_handle: PROCESSTRACE_HANDLE,
+    dns_session_handle: Option<CONTROLTRACE_HANDLE>,
+    dns_trace_handle: Option<PROCESSTRACE_HANDLE>,
     stopped: AtomicBool,
     consumer_exited: Arc<AtomicBool>,
     raw_events: Arc<AtomicU64>,
     parsed_events: Arc<AtomicU64>,
     dropped_events: Arc<AtomicU64>,
     consumer_thread: Option<JoinHandle<()>>,
+    dns_thread: Option<JoinHandle<()>>,
     _context: Box<CallbackContext>,
+    _dns_context: Option<Box<CallbackContext>>,
 }
 
 impl EtwSession {
@@ -192,9 +207,9 @@ impl EtwSession {
         }
 
         // Stop any stale session left over from a crash or previous run.
-        let _ = stop_named_session(SESSION_NAME);
+        let _ = stop_named_session(SESSION_NAME, true);
 
-        let mut props_buf = build_trace_properties_buf(SESSION_NAME);
+        let mut props_buf = build_trace_properties_buf(SESSION_NAME, true);
         let props_ptr = props_buf.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>();
         let session_name_w: Vec<u16> = SESSION_NAME.encode_utf16().chain(Some(0)).collect();
 
@@ -207,7 +222,7 @@ impl EtwSession {
             )
         };
         if err == ERROR_ALREADY_EXISTS {
-            let _ = stop_named_session(SESSION_NAME);
+            let _ = stop_named_session(SESSION_NAME, true);
             let retry = unsafe {
                 StartTraceW(
                     &mut session_handle,
@@ -243,12 +258,18 @@ impl EtwSession {
             SYSTEM_REGISTRY_KW_GENERAL,
             "SystemRegistryProviderGuid",
         )?;
+        enable_system_provider(
+            session_handle,
+            &SystemMemoryProviderGuid,
+            SYSTEM_MEMORY_KW_HARD_FAULTS,
+            "SystemMemoryProviderGuid",
+        )?;
 
         let raw_events = Arc::new(AtomicU64::new(0));
         let parsed_events = Arc::new(AtomicU64::new(0));
         let dropped_events = Arc::new(AtomicU64::new(0));
         let mut context = Box::new(CallbackContext {
-            tx,
+            tx: tx.clone(),
             raw_events: Arc::clone(&raw_events),
             parsed_events: Arc::clone(&parsed_events),
             dropped_events: Arc::clone(&dropped_events),
@@ -256,6 +277,7 @@ impl EtwSession {
             tid_to_pid: HashMap::with_capacity(8192),
             file_names: HashMap::with_capacity(4096),
             pending_file_io: HashMap::with_capacity(1024),
+            pending_dns: HashMap::new(),
         });
         let ctx_ptr: *mut CallbackContext = &mut *context;
 
@@ -269,7 +291,7 @@ impl EtwSession {
 
         let trace_handle = unsafe { OpenTraceW(&mut logfile) };
         if trace_handle.Value == u64::MAX {
-            let _ = stop_handle_session(session_handle, SESSION_NAME);
+            let _ = stop_handle_session(session_handle, SESSION_NAME, true);
             bail!("OpenTraceW failed (invalid trace handle)");
         }
 
@@ -287,16 +309,35 @@ impl EtwSession {
             })
             .context("failed to spawn ETW consumer thread")?;
 
+        let (dns_session_handle, dns_trace_handle, dns_thread, dns_context) =
+            match start_dns_companion(
+                tx,
+                Arc::clone(&raw_events),
+                Arc::clone(&parsed_events),
+                Arc::clone(&dropped_events),
+                qpc_freq,
+            ) {
+                Ok((sh, th, jh, ctx)) => (Some(sh), Some(th), Some(jh), Some(ctx)),
+                Err(err) => {
+                    eprintln!("Warning: DNS ETW telemetry disabled ({err:#}).");
+                    (None, None, None, None)
+                }
+            };
+
         Ok(Self {
             session_handle,
             trace_handle,
+            dns_session_handle,
+            dns_trace_handle,
             stopped: AtomicBool::new(false),
             consumer_exited,
             raw_events,
             parsed_events,
             dropped_events,
             consumer_thread: Some(consumer_thread),
+            dns_thread,
             _context: context,
+            _dns_context: dns_context,
         })
     }
 
@@ -316,14 +357,23 @@ impl EtwSession {
         self.dropped_events.load(Ordering::Relaxed)
     }
 
-    /// Stops the ETW kernel trace session and joins the consumer thread.
+    /// Stops both the kernel and DNS ETW trace sessions and joins consumer threads.
     pub fn stop(&mut self) {
         if self.stopped.swap(true, Ordering::SeqCst) {
             return;
         }
-        let _ = stop_handle_session(self.session_handle, SESSION_NAME);
+        let _ = stop_handle_session(self.session_handle, SESSION_NAME, true);
         let _ = unsafe { CloseTrace(self.trace_handle) };
         if let Some(handle) = self.consumer_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(dns_sh) = self.dns_session_handle.take() {
+            let _ = stop_handle_session(dns_sh, DNS_SESSION_NAME, false);
+        }
+        if let Some(dns_th) = self.dns_trace_handle.take() {
+            let _ = unsafe { CloseTrace(dns_th) };
+        }
+        if let Some(handle) = self.dns_thread.take() {
             let _ = handle.join();
         }
     }
@@ -333,6 +383,94 @@ impl Drop for EtwSession {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+fn start_dns_companion(
+    tx: Sender<RawKernelEvent>,
+    raw_events: Arc<AtomicU64>,
+    parsed_events: Arc<AtomicU64>,
+    dropped_events: Arc<AtomicU64>,
+    qpc_freq: i64,
+) -> Result<(
+    CONTROLTRACE_HANDLE,
+    PROCESSTRACE_HANDLE,
+    JoinHandle<()>,
+    Box<CallbackContext>,
+)> {
+    let _ = stop_named_session(DNS_SESSION_NAME, false);
+
+    let mut props_buf = build_trace_properties_buf(DNS_SESSION_NAME, false);
+    let props_ptr = props_buf.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>();
+    let name_w: Vec<u16> = DNS_SESSION_NAME.encode_utf16().chain(Some(0)).collect();
+
+    let mut session_handle = CONTROLTRACE_HANDLE::default();
+    let err = unsafe {
+        StartTraceW(
+            &mut session_handle,
+            PWSTR(name_w.as_ptr() as *mut u16),
+            props_ptr,
+        )
+    };
+    if err != ERROR_SUCCESS {
+        bail!("StartTraceW(DNS) failed with Win32 error {}", err.0);
+    }
+
+    let enable_err = unsafe {
+        EnableTraceEx2(
+            session_handle,
+            &GUID_DNS_CLIENT,
+            EVENT_CONTROL_CODE_ENABLE_PROVIDER.0,
+            TRACE_LEVEL_INFORMATION as u8,
+            u64::MAX,
+            0,
+            0,
+            None,
+        )
+    };
+    if enable_err != ERROR_SUCCESS {
+        let _ = stop_handle_session(session_handle, DNS_SESSION_NAME, false);
+        bail!("EnableTraceEx2(DNS-Client) failed with Win32 error {}", enable_err.0);
+    }
+
+    let mut context = Box::new(CallbackContext {
+        tx,
+        raw_events,
+        parsed_events,
+        dropped_events,
+        qpc_freq,
+        tid_to_pid: HashMap::new(),
+        file_names: HashMap::new(),
+        pending_file_io: HashMap::new(),
+        pending_dns: HashMap::with_capacity(256),
+    });
+    let ctx_ptr: *mut CallbackContext = &mut *context;
+
+    let mut logger_name_buf: Vec<u16> = DNS_SESSION_NAME.encode_utf16().chain(Some(0)).collect();
+    let mut logfile = EVENT_TRACE_LOGFILEW::default();
+    logfile.LoggerName = PWSTR(logger_name_buf.as_mut_ptr());
+    logfile.Anonymous1.ProcessTraceMode =
+        PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+    logfile.Anonymous2.EventRecordCallback = Some(dns_record_callback);
+    logfile.Context = ctx_ptr.cast::<c_void>();
+
+    let trace_handle = unsafe { OpenTraceW(&mut logfile) };
+    if trace_handle.Value == u64::MAX {
+        let _ = stop_handle_session(session_handle, DNS_SESSION_NAME, false);
+        bail!("OpenTraceW(DNS) failed");
+    }
+
+    let raw_handle_val = trace_handle.Value;
+    let thread = thread::Builder::new()
+        .name("win-trace-dns".to_string())
+        .spawn(move || {
+            let handles = [PROCESSTRACE_HANDLE {
+                Value: raw_handle_val,
+            }];
+            let _ = unsafe { ProcessTrace(&handles, None, None) };
+        })
+        .context("failed to spawn DNS ETW consumer thread")?;
+
+    Ok((session_handle, trace_handle, thread, context))
 }
 
 fn enable_system_provider(
@@ -354,13 +492,13 @@ fn enable_system_provider(
         )
     };
     if err != ERROR_SUCCESS {
-        let _ = stop_handle_session(session_handle, SESSION_NAME);
+        let _ = stop_handle_session(session_handle, SESSION_NAME, true);
         bail!("EnableTraceEx2({label}) failed with Win32 error {}", err.0);
     }
     Ok(())
 }
 
-fn build_trace_properties_buf(session_name: &str) -> Vec<u8> {
+fn build_trace_properties_buf(session_name: &str, system_logger: bool) -> Vec<u8> {
     let struct_size = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
     let name_bytes = (session_name.encode_utf16().count() + 1) * 2;
     let total_size = struct_size + name_bytes + 64;
@@ -370,11 +508,18 @@ fn build_trace_properties_buf(session_name: &str) -> Vec<u8> {
     props.Wnode.BufferSize = total_size as u32;
     props.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
     props.Wnode.ClientContext = 2; // SystemTime (FILETIME 100ns)
-    props.BufferSize = 64; // 64 KB per ETW buffer
-    props.MinimumBuffers = 8;
-    props.MaximumBuffers = 64;
-    props.FlushTimer = 1; // Flush every 1s for responsive daemon updates
-    props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE;
+    if !system_logger {
+        props.Wnode.Guid = DNS_SESSION_GUID;
+    }
+    props.BufferSize = 64;
+    props.MinimumBuffers = if system_logger { 8 } else { 4 };
+    props.MaximumBuffers = if system_logger { 64 } else { 16 };
+    props.FlushTimer = 1;
+    props.LogFileMode = if system_logger {
+        EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE
+    } else {
+        EVENT_TRACE_REAL_TIME_MODE
+    };
     props.EnableFlags = EVENT_TRACE_FLAG(0);
     props.LoggerNameOffset = struct_size as u32;
 
@@ -390,8 +535,8 @@ fn build_trace_properties_buf(session_name: &str) -> Vec<u8> {
     buf
 }
 
-fn stop_named_session(session_name: &str) -> WIN32_ERROR {
-    let mut buf = build_trace_properties_buf(session_name);
+fn stop_named_session(session_name: &str, system_logger: bool) -> WIN32_ERROR {
+    let mut buf = build_trace_properties_buf(session_name, system_logger);
     let props_ptr = buf.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>();
     let name_w: Vec<u16> = session_name.encode_utf16().chain(Some(0)).collect();
     unsafe {
@@ -404,8 +549,12 @@ fn stop_named_session(session_name: &str) -> WIN32_ERROR {
     }
 }
 
-fn stop_handle_session(handle: CONTROLTRACE_HANDLE, session_name: &str) -> WIN32_ERROR {
-    let mut buf = build_trace_properties_buf(session_name);
+fn stop_handle_session(
+    handle: CONTROLTRACE_HANDLE,
+    session_name: &str,
+    system_logger: bool,
+) -> WIN32_ERROR {
+    let mut buf = build_trace_properties_buf(session_name, system_logger);
     let props_ptr = buf.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>();
     let err = unsafe { ControlTraceW(handle, PWSTR::null(), props_ptr, EVENT_TRACE_CONTROL_STOP) };
     if err == ERROR_WMI_INSTANCE_NOT_FOUND {
@@ -498,6 +647,70 @@ unsafe extern "system" fn event_record_callback(record: *mut EVENT_RECORD) {
             if let Some(ev) = parse_tcpip_event(ts_us, opcode, data) {
                 ctx.emit(ev);
             }
+        } else if provider == GUID_PAGE_FAULT {
+            if let Some(ev) = parse_hard_fault_event(
+                ts_us,
+                opcode,
+                header_pid,
+                header_tid,
+                ptr_size,
+                data,
+                &ctx.tid_to_pid,
+            ) {
+                ctx.emit(ev);
+            }
+        }
+
+        ctx.bound_caches();
+    }));
+}
+
+unsafe extern "system" fn dns_record_callback(record: *mut EVENT_RECORD) {
+    if record.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let rec = &*record;
+        if rec.UserContext.is_null() || rec.EventHeader.ProviderId != GUID_DNS_CLIENT {
+            return;
+        }
+        let ctx = &mut *rec.UserContext.cast::<CallbackContext>();
+        ctx.raw_events.fetch_add(1, Ordering::Relaxed);
+
+        let ts_us = filetime_to_unix_us(rec.EventHeader.TimeStamp);
+        let pid = rec.EventHeader.ProcessId;
+        let event_id = rec.EventHeader.EventDescriptor.Id;
+
+        match event_id {
+            3006 => {
+                if let Some(domain) = tdh_get_string(rec, "QueryName") {
+                    if !domain.is_empty() {
+                        ctx.pending_dns
+                            .insert((pid, domain.to_ascii_lowercase()), ts_us);
+                    }
+                }
+            }
+            3008 => {
+                if let Some(domain) = tdh_get_string(rec, "QueryName") {
+                    if !domain.is_empty() {
+                        let key = (pid, domain.to_ascii_lowercase());
+                        let dur_us = ctx
+                            .pending_dns
+                            .remove(&key)
+                            .map(|start_us| (ts_us - start_us).max(0) as u64)
+                            .unwrap_or(0);
+                        let status = tdh_get_u32(rec, "QueryStatus").unwrap_or(0);
+                        ctx.emit(RawKernelEvent::DnsQuery {
+                            ts_us,
+                            dur_us,
+                            pid,
+                            domain,
+                            status,
+                        });
+                    }
+                }
+            }
+            _ => {}
         }
 
         ctx.bound_caches();
@@ -947,6 +1160,32 @@ pub(crate) fn parse_registry_event(
     })
 }
 
+/// Parses Kernel Hard Page Fault (opcode 32):
+/// `InitialTime(i64), ReadOffset(u64), VirtualAddress(ptr), FileObject(ptr), TThreadId(u32), ByteCount(u32)`.
+pub(crate) fn parse_hard_fault_event(
+    ts_us: i64,
+    opcode: u8,
+    header_pid: u32,
+    header_tid: u32,
+    ptr_size: usize,
+    data: &[u8],
+    tid_to_pid: &HashMap<u32, u32>,
+) -> Option<RawKernelEvent> {
+    if opcode != 32 {
+        return None;
+    }
+    let mut cur = 0usize;
+    let _initial_time = read_u64(data, &mut cur)?;
+    let _read_offset = read_u64(data, &mut cur)?;
+    let _virtual_address = read_ptr_as_u64(data, &mut cur, ptr_size)?;
+    let _file_object = read_ptr_as_u64(data, &mut cur, ptr_size)?;
+    let ttid = read_u32(data, &mut cur)?;
+    let bytes = read_u32(data, &mut cur)? as u64;
+    let pid = resolve_pid_from_map(header_pid, ttid.max(header_tid.min(ttid)), tid_to_pid);
+
+    Some(RawKernelEvent::HardPageFault { ts_us, pid, bytes })
+}
+
 /// Parses IPv4 TcpIp events (opcodes 10..=15): `PID(u32), size(u32), daddr(4), saddr(4), dport(u16 BE), sport(u16 BE)`.
 pub(crate) fn parse_tcpip_event(
     ts_us: i64,
@@ -1200,5 +1439,29 @@ mod tests {
         assert!(parse_thread_event(1, &[0; 4]).is_none());
         assert!(parse_registry_event(0, 17, 1, 1, 8, &[0; 8], &tid_to_pid).is_none());
         assert!(parse_tcpip_event(0, 12, &[0; 10]).is_none());
+        assert!(parse_hard_fault_event(0, 32, 1, 1, 8, &[0; 8], &tid_to_pid).is_none());
+    }
+
+    #[test]
+    fn parses_hard_page_fault_with_tid_resolution() {
+        let mut tid_to_pid = HashMap::new();
+        tid_to_pid.insert(4567, 1234);
+
+        let mut hf = Vec::new();
+        hf.extend_from_slice(&1000u64.to_le_bytes()); // InitialTime
+        hf.extend_from_slice(&8192u64.to_le_bytes()); // ReadOffset
+        hf.extend_from_slice(&0x7FF0_0000_0000u64.to_le_bytes()); // VirtualAddress
+        hf.extend_from_slice(&0xABCDu64.to_le_bytes()); // FileObject
+        hf.extend_from_slice(&4567u32.to_le_bytes()); // TThreadId
+        hf.extend_from_slice(&65_536u32.to_le_bytes()); // ByteCount
+
+        match parse_hard_fault_event(9000, 32, u32::MAX, 0, 8, &hf, &tid_to_pid).unwrap() {
+            RawKernelEvent::HardPageFault { ts_us, pid, bytes } => {
+                assert_eq!(ts_us, 9000);
+                assert_eq!(pid, 1234);
+                assert_eq!(bytes, 65_536);
+            }
+            _ => panic!("expected HardPageFault"),
+        }
     }
 }
