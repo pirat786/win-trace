@@ -1,0 +1,243 @@
+use chrono::{DateTime, Local, TimeZone};
+
+use crate::model::{
+    DbOverview, HourlyProcessStat, LaunchSummary, ProcessDiffRow, SpikeSnapshot,
+};
+
+/// Formats a byte count into human-readable IEC-like units.
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Formats milliseconds into ms or seconds for readable columns.
+pub fn format_ms(ms: i64) -> String {
+    if ms >= 10_000 {
+        format!("{:.2} s", ms as f64 / 1000.0)
+    } else {
+        format!("{ms} ms")
+    }
+}
+
+fn format_ts_ms(ts_ms: i64) -> String {
+    match DateTime::from_timestamp_millis(ts_ms) {
+        Some(utc) => utc.with_timezone(&Local).format("%m-%d %H:%M:%S").to_string(),
+        None => "-".to_string(),
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Prints the main telemetry overview: slowest launches, top I/O consumers, and recent spikes.
+pub fn print_report(
+    overview: &DbOverview,
+    hours: u32,
+    launches: &[LaunchSummary],
+    top: &[HourlyProcessStat],
+    spikes: &[SpikeSnapshot],
+) {
+    println!("=== win-trace report (last {hours}h) ===");
+    println!(
+        "Launches: {} | Spikes: {} | Processes: {} | DB size: {}",
+        overview.total_launches,
+        overview.total_spikes,
+        overview.distinct_processes,
+        format_bytes(overview.db_size_bytes)
+    );
+    println!();
+
+    println!("--- Slowest Launches ---");
+    if launches.is_empty() {
+        println!("(no launches recorded in this window)");
+    } else {
+        println!(
+            "{:<14} {:<20} {:>8} {:>5} {:>9} {:>9} {:>7} {:>6} {}",
+            "Time", "Process", "Startup", "DLLs", "I/O Wait", "I/O", "Reg", "Denied", "Slowest DLL Gap"
+        );
+        for l in launches {
+            let dll_info = match &l.slowest_dll {
+                Some(d) => format!("{} ({})", truncate(d, 20), format_ms(l.slowest_dll_gap_ms)),
+                None => "-".to_string(),
+            };
+            let io_total = format_bytes(l.io_read_bytes + l.io_write_bytes);
+            println!(
+                "{:<14} {:<20} {:>8} {:>5} {:>9} {:>9} {:>7} {:>6} {}",
+                format_ts_ms(l.started_at_ms),
+                truncate(&l.process_name, 20),
+                format_ms(l.startup_window_ms),
+                l.dll_count,
+                format_ms(l.total_io_wait_ms),
+                io_total,
+                l.reg_ops,
+                l.access_denied,
+                dll_info
+            );
+        }
+    }
+    println!();
+
+    print_top(top, hours);
+    println!();
+    print_spikes(spikes);
+}
+
+/// Prints the top processes aggregated from `hourly_stats`.
+pub fn print_top(rows: &[HourlyProcessStat], hours: u32) {
+    println!("--- Top Background / I/O Processes (last {hours}h) ---");
+    if rows.is_empty() {
+        println!("(no process telemetry recorded in this window)");
+        return;
+    }
+    println!(
+        "{:<22} {:>7} {:>9} {:>9} {:>9} {:>8} {:>7} {:>9} {:>6}",
+        "Process", "Launch", "Read", "Write", "I/O Wait", "RegOps", "Net", "Denied", "DLLs"
+    );
+    for r in rows {
+        println!(
+            "{:<22} {:>7} {:>9} {:>9} {:>9} {:>8} {:>7} {:>9} {:>6}",
+            truncate(&r.process_name, 22),
+            r.launch_count,
+            format_bytes(r.read_bytes),
+            format_bytes(r.write_bytes),
+            format_ms(r.io_wait_ms),
+            r.reg_ops,
+            format_bytes(r.net_bytes),
+            r.access_denied,
+            r.dll_loads
+        );
+    }
+}
+
+/// Prints captured Flight Recorder spike snapshots.
+pub fn print_spikes(spikes: &[SpikeSnapshot]) {
+    println!("--- Captured Latency Spikes (Flight Recorder) ---");
+    if spikes.is_empty() {
+        println!("(no spikes captured)");
+        return;
+    }
+    println!(
+        "{:>5} {:<14} {:<14} {:<20} {:>9} {}",
+        "ID", "Detected", "Kind", "Process", "Severity", "Summary"
+    );
+    for s in spikes {
+        println!(
+            "{:>5} {:<14} {:<14} {:<20} {:>9} {}",
+            s.id,
+            format_ts_ms(s.detected_at_ms),
+            truncate(&s.kind, 14),
+            truncate(&s.process_name, 20),
+            format_ms(s.severity_ms),
+            s.summary
+        );
+    }
+    println!("Tip: export any spike for Perfetto (ui.perfetto.dev): win-trace export <ID> -o spike.json");
+}
+
+/// Prints A/B startup comparison between two `session_tag` runs.
+pub fn print_diff(tag_a: &str, tag_b: &str, rows: &[ProcessDiffRow]) {
+    println!("=== win-trace diff: '{tag_a}' vs '{tag_b}' ===");
+    if rows.is_empty() {
+        println!("(no common processes found between tags '{tag_a}' and '{tag_b}')");
+        return;
+    }
+    println!(
+        "{:<24} {:>7} {:>10} {:>10} {:>10} {:>8} {:>11}",
+        "Process", "N(A/B)", "Avg A", "Avg B", "Delta", "Change", "I/O Wait A->B"
+    );
+    for r in rows {
+        let sign = if r.delta_ms >= 0.0 { "+" } else { "" };
+        println!(
+            "{:<24} {:>3}/{:<3} {:>8.1}ms {:>8.1}ms {:>+8.1}ms {:>+6.1}% {:>4.0}->{:<4.0}ms",
+            truncate(&r.process_name, 24),
+            r.count_a,
+            r.count_b,
+            r.avg_ms_a,
+            r.avg_ms_b,
+            r.delta_ms,
+            r.delta_pct,
+            r.io_wait_a,
+            r.io_wait_b
+        );
+        let _ = sign;
+    }
+}
+
+/// Prints detailed tree breakdown for a single traced launch (`win-trace trace`).
+pub fn print_single_launch(l: &LaunchSummary) {
+    let ts = Local
+        .timestamp_millis_opt(l.started_at_ms)
+        .single()
+        .map(|dt| dt.format("%Y-%m-%d %H:%M:%S%.3f").to_string())
+        .unwrap_or_else(|| l.started_at_ms.to_string());
+
+    println!(
+        "{} (PID {}, parent {}) started at {} — startup burst: {}",
+        l.process_name,
+        l.pid,
+        l.parent_pid,
+        ts,
+        format_ms(l.startup_window_ms)
+    );
+    if !l.command_line.is_empty() {
+        println!("├─ Command line : {}", l.command_line);
+    }
+    println!("├─ DLLs loaded  : {}", l.dll_count);
+    if let Some(dll) = &l.slowest_dll {
+        println!(
+            "├─ Slowest gap  : {} ({})",
+            dll,
+            format_ms(l.slowest_dll_gap_ms)
+        );
+    }
+    println!(
+        "├─ Disk/File IO : read {}, write {} ({} ops, wait {})",
+        format_bytes(l.io_read_bytes),
+        format_bytes(l.io_write_bytes),
+        l.io_ops,
+        format_ms(l.total_io_wait_ms)
+    );
+    if !l.top_files.is_empty() {
+        println!("├─ Top files    : {}", l.top_files);
+    }
+    println!(
+        "├─ Registry     : {} ops (access denied: {})",
+        l.reg_ops, l.access_denied
+    );
+    if !l.top_reg_keys.is_empty() {
+        println!("├─ Top reg keys : {}", l.top_reg_keys);
+    }
+    if l.net_bytes > 0 || !l.net_hosts.is_empty() {
+        let hosts = if l.net_hosts.is_empty() {
+            "-".to_string()
+        } else {
+            l.net_hosts.clone()
+        };
+        println!("├─ Network      : {} ({hosts})", format_bytes(l.net_bytes));
+    } else {
+        println!("├─ Network      : 0 B");
+    }
+    if !l.child_procs.is_empty() {
+        println!("├─ Spawned child: {}", l.child_procs);
+    }
+    println!("└─ Total IO wait: {}", format_ms(l.total_io_wait_ms));
+}

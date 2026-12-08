@@ -1,0 +1,44 @@
+# win-trace
+
+Kernel-level Windows ETW profiler, 24/7 background telemetry daemon, and SQLite analyzer written in Rust.
+
+## Features
+
+- **24/7 Background Daemon (`daemon`)**: Subscribes to Windows kernel ETW (`Process`, `Thread`, `ImageLoad`, `DiskIo`, `FileIo`, `Registry`, `TcpIp`) with `EVENT_TRACE_SYSTEM_LOGGER_MODE` and `TID -> PID` DPC attribution, aggregates hourly process stats in RAM, tracks per-launch startup bursts, slowest DLL gaps, top files/registry keys, `STATUS_ACCESS_DENIED` failures, network endpoints, and spawned children, and keeps a 30-second in-memory Flight Recorder ring buffer that only flushes raw events to SQLite when a latency spike occurs.
+- **Targeted Launch Tracing (`trace`)**: Measures startup timing, loaded DLL count, slowest DLL stall gap, File/Disk I/O wait, top files/registry keys, permission denials, network endpoints, and child processes (use `--include-existing` to attach to already-running instances like the main `explorer.exe` shell).
+- **A/B Optimization Diff (`diff`)**: Compare startup times and I/O wait before/after system tweaks using `--tag`.
+- **Perfetto Export (`export`)**: Exports any captured spike snapshot to Chrome Trace / Perfetto JSON (`https://ui.perfetto.dev`).
+- **Silent Logon Autostart (`install-task`)**: Registers a Windows Task Scheduler logon job with highest privileges (`/RL HIGHEST`) so no UAC prompt appears on boot.
+
+## Requirements
+
+- Windows 10 / 11
+- Administrator privileges for `daemon`, `trace`, and `install-task` (read-only `report`, `top`, `spikes`, `diff`, `export` work without elevation).
+
+## Quick Start
+
+Double-click `win-trace.exe` (or run it without arguments) to automatically request Administrator privileges and open the interactive numbered terminal menu.
+
+```powershell
+# Build release binary
+cargo build --release
+
+# From an Administrator PowerShell:
+# 1. Trace Explorer startup or attach to the running Explorer shell for 8 seconds
+.\target\release\win-trace.exe trace explorer.exe --launch --include-existing --tag before
+
+# 2. Run continuous 24/7 background telemetry
+.\target\release\win-trace.exe daemon
+
+# 3. Install silent background startup on Windows logon
+.\target\release\win-trace.exe install-task
+
+# From any normal PowerShell (no Admin needed):
+.\target\release\win-trace.exe report --hours 24
+.\target\release\win-trace.exe top --sort io-wait --hours 24
+.\target\release\win-trace.exe spikes --hours 24
+.\target\release\win-trace.exe diff before after
+.\target\release\win-trace.exe export 1 -o spike-1.json
+```
+
+Default database path: `%LOCALAPPDATA%\win-trace\trace.db` (override with `--db <path>`).

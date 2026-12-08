@@ -1,0 +1,977 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use anyhow::{Context, Result};
+use serde_json::{json, Value};
+
+use crate::model::{
+    CompactEvent, FileIoOp, HourlyProcessStat, LaunchSummary, RawKernelEvent, SpikeSnapshot,
+};
+
+const SPIKE_COOLDOWN_MS: i64 = 15_000;
+pub const STATUS_ACCESS_DENIED: u32 = 0xC000_0022;
+
+/// Tuning knobs for in-memory aggregation and Flight Recorder spike capture.
+#[derive(Debug, Clone)]
+pub struct AggregatorConfig {
+    pub slow_launch_ms: u64,
+    pub slow_io_ms: u64,
+    pub startup_window_ms: u64,
+    pub ring_window_secs: i64,
+    pub ring_max_events: usize,
+    pub session_tag: Option<String>,
+}
+
+impl Default for AggregatorConfig {
+    fn default() -> Self {
+        Self {
+            slow_launch_ms: 500,
+            slow_io_ms: 100,
+            startup_window_ms: 5_000,
+            ring_window_secs: 30,
+            ring_max_events: 20_000,
+            session_tag: None,
+        }
+    }
+}
+
+/// Ready-to-flush batch produced by `Aggregator::drain_ready`.
+#[derive(Debug, Default)]
+pub struct FlushBatch {
+    pub launches: Vec<LaunchSummary>,
+    pub hourly: Vec<HourlyProcessStat>,
+    pub spikes: Vec<SpikeSnapshot>,
+}
+
+impl FlushBatch {
+    pub fn is_empty(&self) -> bool {
+        self.launches.is_empty() && self.hourly.is_empty() && self.spikes.is_empty()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ActiveProcess {
+    pid: u32,
+    parent_pid: u32,
+    process_name: String,
+    command_line: String,
+    started_at_us: i64,
+    last_startup_activity_us: i64,
+    last_dll_ts_us: i64,
+    prev_dll_name: Option<String>,
+    dll_count: u32,
+    slowest_dll: Option<String>,
+    slowest_dll_gap_us: i64,
+    io_read_bytes: u64,
+    io_write_bytes: u64,
+    io_ops: u64,
+    total_io_wait_us: u64,
+    exit_at_us: Option<i64>,
+    reg_ops: u64,
+    access_denied: u32,
+    net_bytes: u64,
+    file_hits: HashMap<String, u32>,
+    reg_hits: HashMap<String, u32>,
+    net_hosts: HashSet<String>,
+    child_procs: Vec<String>,
+}
+
+impl ActiveProcess {
+    fn new(
+        pid: u32,
+        parent_pid: u32,
+        process_name: String,
+        command_line: String,
+        started_at_us: i64,
+    ) -> Self {
+        Self {
+            pid,
+            parent_pid,
+            process_name,
+            command_line,
+            started_at_us,
+            last_startup_activity_us: started_at_us,
+            last_dll_ts_us: started_at_us,
+            prev_dll_name: None,
+            dll_count: 0,
+            slowest_dll: None,
+            slowest_dll_gap_us: 0,
+            io_read_bytes: 0,
+            io_write_bytes: 0,
+            io_ops: 0,
+            total_io_wait_us: 0,
+            exit_at_us: None,
+            reg_ops: 0,
+            access_denied: 0,
+            net_bytes: 0,
+            file_hits: HashMap::new(),
+            reg_hits: HashMap::new(),
+            net_hosts: HashSet::new(),
+            child_procs: Vec::new(),
+        }
+    }
+
+    fn startup_duration_ms(&self) -> i64 {
+        let end_us = match self.exit_at_us {
+            Some(exit_us) if exit_us >= self.started_at_us => {
+                exit_us.min(self.last_startup_activity_us.max(exit_us))
+            }
+            _ => self.last_startup_activity_us,
+        };
+        ((end_us - self.started_at_us).max(0)) / 1_000
+    }
+
+    fn record_file_hit(&mut self, path: &str) {
+        if path.is_empty() {
+            return;
+        }
+        let key = basename(path);
+        if key.is_empty() {
+            return;
+        }
+        if self.file_hits.contains_key(&key) || self.file_hits.len() < 256 {
+            *self.file_hits.entry(key).or_insert(0) += 1;
+        }
+    }
+
+    fn record_reg_hit(&mut self, key_name: &str) {
+        if key_name.is_empty() {
+            return;
+        }
+        let short = short_reg_key(key_name);
+        if short.is_empty() {
+            return;
+        }
+        if self.reg_hits.contains_key(&short) || self.reg_hits.len() < 256 {
+            *self.reg_hits.entry(short).or_insert(0) += 1;
+        }
+    }
+
+    fn record_net_host(&mut self, remote_addr: &str) {
+        if !remote_addr.is_empty() && self.net_hosts.len() < 32 {
+            self.net_hosts.insert(remote_addr.to_string());
+        }
+    }
+
+    fn to_summary(&self, session_tag: Option<String>) -> LaunchSummary {
+        let mut hosts: Vec<&str> = self.net_hosts.iter().map(String::as_str).collect();
+        hosts.sort_unstable();
+
+        LaunchSummary {
+            id: 0,
+            session_tag,
+            pid: self.pid,
+            parent_pid: self.parent_pid,
+            process_name: self.process_name.clone(),
+            command_line: self.command_line.clone(),
+            started_at_ms: self.started_at_us / 1_000,
+            startup_window_ms: self.startup_duration_ms(),
+            dll_count: self.dll_count,
+            slowest_dll: self.slowest_dll.clone(),
+            slowest_dll_gap_ms: self.slowest_dll_gap_us / 1_000,
+            io_read_bytes: self.io_read_bytes,
+            io_write_bytes: self.io_write_bytes,
+            io_ops: self.io_ops,
+            total_io_wait_ms: (self.total_io_wait_us / 1_000) as i64,
+            exit_at_ms: self.exit_at_us.map(|us| us / 1_000),
+            reg_ops: self.reg_ops,
+            access_denied: self.access_denied,
+            net_bytes: self.net_bytes,
+            net_hosts: hosts.join(", "),
+            top_files: format_top_counts(&self.file_hits, 5),
+            top_reg_keys: format_top_counts(&self.reg_hits, 5),
+            child_procs: self.child_procs.join(", "),
+        }
+    }
+}
+
+/// Stateful in-memory kernel event aggregator and 30s Flight Recorder.
+pub struct Aggregator {
+    config: AggregatorConfig,
+    pid_names: HashMap<u32, String>,
+    active_processes: HashMap<u32, ActiveProcess>,
+    hourly_stats: HashMap<(i64, String), HourlyProcessStat>,
+    flight_recorder: VecDeque<CompactEvent>,
+    pending_spikes: Vec<SpikeSnapshot>,
+    last_spike_at_ms: HashMap<(u32, String), i64>,
+}
+
+impl Aggregator {
+    pub fn new(config: AggregatorConfig) -> Self {
+        Self {
+            config,
+            pid_names: HashMap::new(),
+            active_processes: HashMap::new(),
+            hourly_stats: HashMap::new(),
+            flight_recorder: VecDeque::with_capacity(1024),
+            pending_spikes: Vec::new(),
+            last_spike_at_ms: HashMap::new(),
+        }
+    }
+
+    /// Registers an already-running process for targeted activity tracing (`--include-existing`).
+    pub fn track_existing_process(&mut self, pid: u32, image_name: &str, now_us: i64) {
+        let proc_name = normalize_proc_name(image_name, pid);
+        self.pid_names.insert(pid, proc_name.clone());
+        self.active_processes.entry(pid).or_insert_with(|| {
+            ActiveProcess::new(
+                pid,
+                0,
+                proc_name,
+                "[existing process]".to_string(),
+                now_us,
+            )
+        });
+    }
+
+    /// Ingests one normalized kernel event into active trackers, hourly rollups, and ring buffer.
+    pub fn ingest(&mut self, ev: RawKernelEvent) {
+        match ev {
+            RawKernelEvent::ProcessStart {
+                ts_us,
+                pid,
+                parent_pid,
+                image_name,
+                command_line,
+            } => {
+                let proc_name = normalize_proc_name(&image_name, pid);
+                self.pid_names.insert(pid, proc_name.clone());
+
+                if let Some(parent) = self.active_processes.get_mut(&parent_pid) {
+                    if parent.child_procs.len() < 16 {
+                        parent.child_procs.push(format!("{proc_name}({pid})"));
+                    }
+                }
+
+                self.push_ring(CompactEvent {
+                    ts_us,
+                    dur_us: 1_000,
+                    pid,
+                    cat: "process".to_string(),
+                    name: format!("start:{proc_name}"),
+                    bytes: 0,
+                });
+
+                let entry = self.hourly_entry(ts_us, &proc_name);
+                entry.launch_count += 1;
+
+                self.active_processes.insert(
+                    pid,
+                    ActiveProcess::new(pid, parent_pid, proc_name, command_line, ts_us),
+                );
+            }
+            RawKernelEvent::ProcessRundown { pid, image_name } => {
+                let proc_name = normalize_proc_name(&image_name, pid);
+                self.pid_names.insert(pid, proc_name);
+            }
+            RawKernelEvent::ProcessEnd {
+                ts_us,
+                pid,
+                exit_status: _,
+            } => {
+                let proc_name = self.resolve_proc_name(pid);
+                self.push_ring(CompactEvent {
+                    ts_us,
+                    dur_us: 500,
+                    pid,
+                    cat: "process".to_string(),
+                    name: format!("exit:{proc_name}"),
+                    bytes: 0,
+                });
+
+                if let Some(active) = self.active_processes.get_mut(&pid) {
+                    active.exit_at_us = Some(ts_us);
+                }
+            }
+            RawKernelEvent::ImageLoad {
+                ts_us,
+                pid,
+                image_path,
+                image_size,
+            } => {
+                let base = basename(&image_path);
+                if base.to_ascii_lowercase().ends_with(".exe") {
+                    self.pid_names.entry(pid).or_insert_with(|| base.clone());
+                }
+                let proc_name = self.resolve_proc_name(pid);
+
+                self.push_ring(CompactEvent {
+                    ts_us,
+                    dur_us: 200,
+                    pid,
+                    cat: "image_load".to_string(),
+                    name: base.clone(),
+                    bytes: image_size,
+                });
+
+                let entry = self.hourly_entry(ts_us, &proc_name);
+                entry.dll_loads += 1;
+
+                let window_us = (self.config.startup_window_ms as i64) * 1_000;
+                if let Some(active) = self.active_processes.get_mut(&pid) {
+                    if ts_us >= active.started_at_us
+                        && ts_us - active.started_at_us <= window_us
+                    {
+                        active.dll_count += 1;
+                        let gap_us = ts_us - active.last_dll_ts_us;
+                        if gap_us > active.slowest_dll_gap_us {
+                            active.slowest_dll_gap_us = gap_us;
+                            active.slowest_dll = Some(
+                                active
+                                    .prev_dll_name
+                                    .clone()
+                                    .unwrap_or_else(|| base.clone()),
+                            );
+                        }
+                        active.last_dll_ts_us = ts_us;
+                        active.prev_dll_name = Some(base);
+                        if ts_us > active.last_startup_activity_us {
+                            active.last_startup_activity_us = ts_us;
+                        }
+                    }
+                }
+            }
+            RawKernelEvent::FileIo {
+                ts_us,
+                dur_us,
+                pid,
+                op,
+                bytes,
+                nt_status,
+                path,
+            } => {
+                let proc_name = self.resolve_proc_name(pid);
+                let denied = nt_status == STATUS_ACCESS_DENIED;
+                let label = if path.is_empty() {
+                    format!("file:{}", op.as_str())
+                } else {
+                    format!("{}:{}", op.as_str(), basename(&path))
+                };
+
+                self.push_ring(CompactEvent {
+                    ts_us,
+                    dur_us,
+                    pid,
+                    cat: if denied {
+                        "access_denied".to_string()
+                    } else {
+                        "file_io".to_string()
+                    },
+                    name: label,
+                    bytes,
+                });
+
+                let is_write = matches!(op, FileIoOp::Write | FileIoOp::Delete);
+                let dur_ms = (dur_us / 1_000) as i64;
+
+                let entry = self.hourly_entry(ts_us, &proc_name);
+                entry.io_ops += 1;
+                entry.io_wait_ms += dur_ms;
+                if is_write {
+                    entry.write_bytes += bytes;
+                } else {
+                    entry.read_bytes += bytes;
+                }
+                if denied {
+                    entry.access_denied += 1;
+                }
+
+                let window_us = (self.config.startup_window_ms as i64) * 1_000;
+                if let Some(active) = self.active_processes.get_mut(&pid) {
+                    if ts_us >= active.started_at_us
+                        && ts_us - active.started_at_us <= window_us
+                    {
+                        active.io_ops += 1;
+                        active.total_io_wait_us += dur_us;
+                        if is_write {
+                            active.io_write_bytes += bytes;
+                        } else {
+                            active.io_read_bytes += bytes;
+                        }
+                        if denied {
+                            active.access_denied += 1;
+                        }
+                        active.record_file_hit(&path);
+                        if ts_us > active.last_startup_activity_us {
+                            active.last_startup_activity_us = ts_us;
+                        }
+                    }
+                }
+
+                if dur_us >= self.config.slow_io_ms * 1_000 {
+                    let target = if path.is_empty() {
+                        op.as_str().to_string()
+                    } else {
+                        path
+                    };
+                    self.maybe_capture_spike(
+                        ts_us / 1_000,
+                        "slow_file_io",
+                        pid,
+                        &proc_name,
+                        dur_ms,
+                        format!("{proc_name} file {} took {dur_ms} ms ({target})", op.as_str()),
+                    );
+                }
+            }
+            RawKernelEvent::DiskIo {
+                ts_us,
+                dur_us,
+                pid,
+                is_write,
+                bytes,
+                disk_number,
+            } => {
+                let proc_name = self.resolve_proc_name(pid);
+                let kind_label = if is_write { "write" } else { "read" };
+
+                self.push_ring(CompactEvent {
+                    ts_us,
+                    dur_us,
+                    pid,
+                    cat: "disk_io".to_string(),
+                    name: format!("disk{disk_number}:{kind_label}"),
+                    bytes,
+                });
+
+                let dur_ms = (dur_us / 1_000) as i64;
+                let entry = self.hourly_entry(ts_us, &proc_name);
+                entry.io_ops += 1;
+                entry.io_wait_ms += dur_ms;
+                if is_write {
+                    entry.write_bytes += bytes;
+                } else {
+                    entry.read_bytes += bytes;
+                }
+
+                let window_us = (self.config.startup_window_ms as i64) * 1_000;
+                if let Some(active) = self.active_processes.get_mut(&pid) {
+                    if ts_us >= active.started_at_us
+                        && ts_us - active.started_at_us <= window_us
+                    {
+                        active.io_ops += 1;
+                        active.total_io_wait_us += dur_us;
+                        if is_write {
+                            active.io_write_bytes += bytes;
+                        } else {
+                            active.io_read_bytes += bytes;
+                        }
+                        if ts_us > active.last_startup_activity_us {
+                            active.last_startup_activity_us = ts_us;
+                        }
+                    }
+                }
+
+                if dur_us >= self.config.slow_io_ms * 1_000 {
+                    self.maybe_capture_spike(
+                        ts_us / 1_000,
+                        "slow_disk_io",
+                        pid,
+                        &proc_name,
+                        dur_ms,
+                        format!(
+                            "{proc_name} disk{disk_number} {kind_label} took {dur_ms} ms ({bytes} B)"
+                        ),
+                    );
+                }
+            }
+            RawKernelEvent::Registry {
+                ts_us,
+                pid,
+                opcode: _,
+                status,
+                key_name,
+            } => {
+                let proc_name = self.resolve_proc_name(pid);
+                let denied = status == STATUS_ACCESS_DENIED;
+
+                let entry = self.hourly_entry(ts_us, &proc_name);
+                entry.reg_ops += 1;
+                if denied {
+                    entry.access_denied += 1;
+                }
+
+                if denied {
+                    self.push_ring(CompactEvent {
+                        ts_us,
+                        dur_us: 100,
+                        pid,
+                        cat: "access_denied".to_string(),
+                        name: format!("reg:{}", short_reg_key(&key_name)),
+                        bytes: 0,
+                    });
+                }
+
+                let window_us = (self.config.startup_window_ms as i64) * 1_000;
+                if let Some(active) = self.active_processes.get_mut(&pid) {
+                    if ts_us >= active.started_at_us
+                        && ts_us - active.started_at_us <= window_us
+                    {
+                        active.reg_ops += 1;
+                        if denied {
+                            active.access_denied += 1;
+                        }
+                        active.record_reg_hit(&key_name);
+                        if ts_us > active.last_startup_activity_us {
+                            active.last_startup_activity_us = ts_us;
+                        }
+                    }
+                }
+            }
+            RawKernelEvent::Network {
+                ts_us,
+                pid,
+                is_send,
+                is_connect,
+                remote_addr,
+                bytes,
+            } => {
+                let proc_name = self.resolve_proc_name(pid);
+                let action = if is_connect {
+                    "connect"
+                } else if is_send {
+                    "send"
+                } else {
+                    "recv"
+                };
+
+                self.push_ring(CompactEvent {
+                    ts_us,
+                    dur_us: 200,
+                    pid,
+                    cat: "network".to_string(),
+                    name: format!("{action}:{remote_addr}"),
+                    bytes,
+                });
+
+                let entry = self.hourly_entry(ts_us, &proc_name);
+                entry.net_bytes += bytes;
+
+                let window_us = (self.config.startup_window_ms as i64) * 1_000;
+                if let Some(active) = self.active_processes.get_mut(&pid) {
+                    if ts_us >= active.started_at_us
+                        && ts_us - active.started_at_us <= window_us
+                    {
+                        active.net_bytes += bytes;
+                        active.record_net_host(&remote_addr);
+                        if ts_us > active.last_startup_activity_us {
+                            active.last_startup_activity_us = ts_us;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Drains finished launch summaries, hourly stats, and pending spikes ready for DB flush.
+    pub fn drain_ready(&mut self, now_ms: i64, force_all: bool) -> FlushBatch {
+        let now_us = now_ms * 1_000;
+        let window_us = (self.config.startup_window_ms as i64) * 1_000;
+
+        let ready_pids: Vec<u32> = self
+            .active_processes
+            .iter()
+            .filter_map(|(&pid, proc_state)| {
+                let expired = now_us - proc_state.started_at_us >= window_us;
+                if force_all || proc_state.exit_at_us.is_some() || expired {
+                    Some(pid)
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let mut launches = Vec::with_capacity(ready_pids.len());
+        for pid in ready_pids {
+            if let Some(proc_state) = self.active_processes.remove(&pid) {
+                let summary = proc_state.to_summary(self.config.session_tag.clone());
+                if summary.startup_window_ms >= self.config.slow_launch_ms as i64 {
+                    let dll_hint = summary
+                        .slowest_dll
+                        .as_deref()
+                        .map(|d| {
+                            format!(", slowest DLL gap: {d} ({} ms)", summary.slowest_dll_gap_ms)
+                        })
+                        .unwrap_or_default();
+                    let msg = format!(
+                        "{} startup burst {} ms ({} DLLs, {} ms I/O wait{dll_hint})",
+                        summary.process_name,
+                        summary.startup_window_ms,
+                        summary.dll_count,
+                        summary.total_io_wait_ms
+                    );
+                    self.maybe_capture_spike(
+                        now_ms,
+                        "slow_launch",
+                        summary.pid,
+                        &summary.process_name,
+                        summary.startup_window_ms,
+                        msg,
+                    );
+                }
+                if proc_state.exit_at_us.is_some() {
+                    self.pid_names.remove(&pid);
+                }
+                launches.push(summary);
+            }
+        }
+
+        if self.pid_names.len() > 20_000 {
+            self.pid_names.clear();
+        }
+
+        let hourly: Vec<HourlyProcessStat> = self.hourly_stats.drain().map(|(_, v)| v).collect();
+        let spikes = std::mem::take(&mut self.pending_spikes);
+
+        FlushBatch {
+            launches,
+            hourly,
+            spikes,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn ring_len(&self) -> usize {
+        self.flight_recorder.len()
+    }
+
+    fn resolve_proc_name(&self, pid: u32) -> String {
+        if pid == 0 {
+            return "System Idle".to_string();
+        }
+        if pid == 4 {
+            return "System".to_string();
+        }
+        self.pid_names
+            .get(&pid)
+            .cloned()
+            .unwrap_or_else(|| format!("pid:{pid}"))
+    }
+
+    fn hourly_entry(&mut self, ts_us: i64, process_name: &str) -> &mut HourlyProcessStat {
+        let bucket_hour = ts_us / 3_600_000_000;
+        let key = (bucket_hour, process_name.to_string());
+        self.hourly_stats.entry(key).or_insert_with(|| HourlyProcessStat {
+            bucket_hour,
+            process_name: process_name.to_string(),
+            launch_count: 0,
+            read_bytes: 0,
+            write_bytes: 0,
+            io_ops: 0,
+            io_wait_ms: 0,
+            dll_loads: 0,
+            reg_ops: 0,
+            net_bytes: 0,
+            access_denied: 0,
+        })
+    }
+
+    fn push_ring(&mut self, ev: CompactEvent) {
+        let cutoff_us = ev.ts_us - self.config.ring_window_secs * 1_000_000;
+        self.flight_recorder.push_back(ev);
+
+        while self.flight_recorder.len() > self.config.ring_max_events {
+            self.flight_recorder.pop_front();
+        }
+        while let Some(front) = self.flight_recorder.front() {
+            if front.ts_us < cutoff_us {
+                self.flight_recorder.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn maybe_capture_spike(
+        &mut self,
+        detected_at_ms: i64,
+        kind: &str,
+        pid: u32,
+        process_name: &str,
+        severity_ms: i64,
+        summary: String,
+    ) {
+        let key = (pid, kind.to_string());
+        if let Some(&last_ms) = self.last_spike_at_ms.get(&key) {
+            if detected_at_ms - last_ms < SPIKE_COOLDOWN_MS {
+                return;
+            }
+        }
+        self.last_spike_at_ms.insert(key, detected_at_ms);
+
+        if self.last_spike_at_ms.len() > 5_000 {
+            self.last_spike_at_ms
+                .retain(|_, &mut t| detected_at_ms - t < SPIKE_COOLDOWN_MS * 4);
+        }
+
+        let snapshot_events: Vec<&CompactEvent> = self.flight_recorder.iter().collect();
+        let events_json =
+            serde_json::to_string(&snapshot_events).unwrap_or_else(|_| "[]".to_string());
+
+        self.pending_spikes.push(SpikeSnapshot {
+            id: 0,
+            detected_at_ms,
+            kind: kind.to_string(),
+            pid,
+            process_name: process_name.to_string(),
+            severity_ms,
+            summary,
+            events_json,
+        });
+    }
+}
+
+/// Converts a stored `SpikeSnapshot` into Chrome Trace / Perfetto JSON (`ui.perfetto.dev`).
+pub fn build_perfetto_json(spike: &SpikeSnapshot) -> Result<String> {
+    let events: Vec<CompactEvent> = serde_json::from_str(&spike.events_json)
+        .context("failed to parse spike events_json")?;
+
+    let mut trace_events: Vec<Value> = Vec::with_capacity(events.len() + 1);
+    for ev in &events {
+        trace_events.push(json!({
+            "ph": "X",
+            "ts": ev.ts_us,
+            "dur": ev.dur_us.max(1),
+            "pid": ev.pid,
+            "tid": 1,
+            "cat": ev.cat,
+            "name": ev.name,
+            "args": {
+                "bytes": ev.bytes
+            }
+        }));
+    }
+
+    let root = json!({
+        "displayTimeUnit": "ms",
+        "metadata": {
+            "spike_id": spike.id,
+            "kind": spike.kind,
+            "process_name": spike.process_name,
+            "severity_ms": spike.severity_ms,
+            "summary": spike.summary,
+        },
+        "traceEvents": trace_events
+    });
+
+    serde_json::to_string_pretty(&root).context("failed to serialize Perfetto JSON")
+}
+
+fn format_top_counts(map: &HashMap<String, u32>, limit: usize) -> String {
+    if map.is_empty() {
+        return String::new();
+    }
+    let mut pairs: Vec<(&str, u32)> = map.iter().map(|(k, &v)| (k.as_str(), v)).collect();
+    pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    pairs
+        .into_iter()
+        .take(limit)
+        .map(|(k, v)| format!("{k} ({v})"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn short_reg_key(raw: &str) -> String {
+    let trimmed = raw.trim_end_matches('\\');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let normalized = if let Some(rest) = trimmed.strip_prefix(r"\REGISTRY\MACHINE\") {
+        format!(r"HKLM\{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix(r"\REGISTRY\USER\") {
+        if let Some((_, sub)) = rest.split_once('\\') {
+            format!(r"HKCU\{sub}")
+        } else {
+            r"HKCU".to_string()
+        }
+    } else {
+        trimmed.to_string()
+    };
+
+    let parts: Vec<&str> = normalized.split('\\').filter(|s| !s.is_empty()).collect();
+    if parts.len() <= 4 {
+        normalized
+    } else {
+        format!(r"{}\...\{}", parts[0], parts[parts.len() - 2..].join("\\"))
+    }
+}
+
+fn normalize_proc_name(image_name: &str, pid: u32) -> String {
+    let base = basename(image_name);
+    if base.is_empty() {
+        format!("pid:{pid}")
+    } else {
+        base
+    }
+}
+
+pub(crate) fn basename(path: &str) -> String {
+    let trimmed = path.trim_end_matches(['\\', '/']);
+    trimmed
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_window_registry_network_permissions_and_children_are_tracked() {
+        let mut agg = Aggregator::new(AggregatorConfig {
+            slow_launch_ms: 300,
+            slow_io_ms: 100,
+            startup_window_ms: 5_000,
+            ring_window_secs: 30,
+            ring_max_events: 1000,
+            session_tag: Some("test-run".to_string()),
+        });
+
+        let t0 = 1_700_000_000_000_000i64;
+        // Rundown event registers existing PID without creating a launch.
+        agg.ingest(RawKernelEvent::ProcessRundown {
+            pid: 100,
+            image_name: "svchost.exe".to_string(),
+        });
+
+        agg.ingest(RawKernelEvent::ProcessStart {
+            ts_us: t0,
+            pid: 4242,
+            parent_pid: 100,
+            image_name: r"\Device\HarddiskVolume3\Windows\explorer.exe".to_string(),
+            command_line: "explorer.exe".to_string(),
+        });
+        agg.ingest(RawKernelEvent::ImageLoad {
+            ts_us: t0 + 20_000,
+            pid: 4242,
+            image_path: r"C:\Windows\System32\ntdll.dll".to_string(),
+            image_size: 2048,
+        });
+        agg.ingest(RawKernelEvent::ImageLoad {
+            ts_us: t0 + 50_000,
+            pid: 4242,
+            image_path: r"C:\Program Files\Cloud\SlowShellExt.dll".to_string(),
+            image_size: 4096,
+        });
+        agg.ingest(RawKernelEvent::ImageLoad {
+            ts_us: t0 + 470_000,
+            pid: 4242,
+            image_path: r"C:\Windows\System32\user32.dll".to_string(),
+            image_size: 1024,
+        });
+        agg.ingest(RawKernelEvent::FileIo {
+            ts_us: t0 + 480_000,
+            dur_us: 15_000,
+            pid: 4242,
+            op: FileIoOp::Read,
+            bytes: 8192,
+            nt_status: 0,
+            path: r"C:\Users\demo\Desktop\desktop.ini".to_string(),
+        });
+        agg.ingest(RawKernelEvent::Registry {
+            ts_us: t0 + 490_000,
+            pid: 4242,
+            opcode: 17,
+            status: STATUS_ACCESS_DENIED,
+            key_name: r"\REGISTRY\MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies"
+                .to_string(),
+        });
+        agg.ingest(RawKernelEvent::Network {
+            ts_us: t0 + 500_000,
+            pid: 4242,
+            is_send: true,
+            is_connect: true,
+            remote_addr: "20.190.159.0:443".to_string(),
+            bytes: 512,
+        });
+        // Child spawned by PID 4242
+        agg.ingest(RawKernelEvent::ProcessStart {
+            ts_us: t0 + 510_000,
+            pid: 4300,
+            parent_pid: 4242,
+            image_name: "RuntimeBroker.exe".to_string(),
+            command_line: "RuntimeBroker.exe".to_string(),
+        });
+
+        let batch = agg.drain_ready((t0 / 1_000) + 6_000, false);
+        assert_eq!(batch.launches.len(), 2);
+
+        let exp = batch
+            .launches
+            .iter()
+            .find(|l| l.process_name == "explorer.exe")
+            .unwrap();
+        assert_eq!(exp.dll_count, 3);
+        assert_eq!(exp.slowest_dll.as_deref(), Some("SlowShellExt.dll"));
+        assert_eq!(exp.slowest_dll_gap_ms, 420);
+        assert_eq!(exp.startup_window_ms, 500);
+        assert_eq!(exp.reg_ops, 1);
+        assert_eq!(exp.access_denied, 1);
+        assert_eq!(exp.net_bytes, 512);
+        assert_eq!(exp.net_hosts, "20.190.159.0:443");
+        assert!(exp.top_files.contains("desktop.ini (1)"));
+        assert!(exp.top_reg_keys.contains("CurrentVersion\\Policies (1)"));
+        assert_eq!(exp.child_procs, "RuntimeBroker.exe(4300)");
+
+        let stat_exp = batch
+            .hourly
+            .iter()
+            .find(|h| h.process_name == "explorer.exe")
+            .unwrap();
+        assert_eq!(stat_exp.launch_count, 1);
+        assert_eq!(stat_exp.reg_ops, 1);
+        assert_eq!(stat_exp.net_bytes, 512);
+        assert_eq!(stat_exp.access_denied, 1);
+
+        // svchost.exe was rundown-only, so launch_count must be 0 / absent.
+        assert!(batch
+            .launches
+            .iter()
+            .all(|l| l.process_name != "svchost.exe"));
+
+        let perfetto = build_perfetto_json(&batch.spikes[0]).unwrap();
+        let parsed: Value = serde_json::from_str(&perfetto).unwrap();
+        assert!(!parsed["traceEvents"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ring_buffer_evicts_old_events_and_spike_cooldown_works() {
+        let mut agg = Aggregator::new(AggregatorConfig {
+            slow_io_ms: 50,
+            ring_window_secs: 30,
+            ring_max_events: 100,
+            ..Default::default()
+        });
+
+        let t0 = 1_700_000_000_000_000i64;
+        agg.ingest(RawKernelEvent::DiskIo {
+            ts_us: t0,
+            dur_us: 80_000,
+            pid: 555,
+            is_write: false,
+            bytes: 4096,
+            disk_number: 0,
+        });
+        agg.ingest(RawKernelEvent::DiskIo {
+            ts_us: t0 + 5_000_000,
+            dur_us: 90_000,
+            pid: 555,
+            is_write: false,
+            bytes: 4096,
+            disk_number: 0,
+        });
+        agg.ingest(RawKernelEvent::DiskIo {
+            ts_us: t0 + 40_000_000,
+            dur_us: 120_000,
+            pid: 555,
+            is_write: true,
+            bytes: 8192,
+            disk_number: 0,
+        });
+
+        assert_eq!(agg.ring_len(), 1);
+        let batch = agg.drain_ready((t0 / 1_000) + 41_000, true);
+        assert_eq!(batch.spikes.len(), 2);
+    }
+}
