@@ -4,8 +4,9 @@ Kernel-level Windows ETW profiler, 24/7 background telemetry daemon, and SQLite 
 
 ## Features
 
-- **24/7 Background Daemon (`daemon`)**: Subscribes to Windows kernel ETW (`Process`, `Thread`, `ImageLoad`, `DiskIo`, `FileIo`, `Registry`, `TcpIp` IPv4/IPv6, `UdpIp` IPv4/IPv6, `HardPageFault`, kernel `DPC`/`ISR` driver latency, CPU wakeups), companion `Microsoft-Windows-DNS-Client` and `Microsoft-Windows-TaskScheduler` ETW sessions, and a 5-second `ProcessSampler` (CPU, RAM, handles, threads, `svchost.exe [ServiceName]`, PDH per-process GPU% and Dedicated VRAM). Tracks startup bursts, slowest DLL gaps, top files/registry keys, `STATUS_ACCESS_DENIED`, network endpoints, DNS stalls, kernel driver latency spikes, scheduled tasks, non-zero exits, and spawned children, while keeping a 30-second in-memory Flight Recorder ring buffer that saves up to 500 PID-scoped events per spike.
-- **Automated Diagnostics (`advise`)**: Scans the collected SQLite database to surface spawn loops, registry spam, slow DLLs, DNS stalls, kernel driver DPC/ISR spikes, frequent Task Scheduler jobs, I/O & hard page-fault pressure, memory/handle/GPU/VRAM bloat, and crashes.
+- **24/7 Background Daemon (`daemon`)**: Subscribes to Windows kernel ETW (`Process`, `Thread`, `ImageLoad`, `DiskIo`, `FileIo`, `Registry`, `TcpIp` IPv4/IPv6, `UdpIp` IPv4/IPv6, `HardPageFault`, kernel `DPC`/`ISR` driver latency, CPU wakeups), companion `Microsoft-Windows-DNS-Client` and `Microsoft-Windows-TaskScheduler` ETW sessions, a 5-second `ProcessSampler` (CPU, RAM, handles, threads, `svchost.exe [ServiceName]`, PDH per-process GPU% and Dedicated VRAM), 30-second CPU clock/thermal monitoring, and 60-second Windows Event Log polling (`Kernel-Power`, `WHEA-Logger`, `Display`, `Application Error`). Records top files/registry keys per process directly in `hourly_stats` and keeps a 30-second Flight Recorder ring buffer.
+- **Automated Diagnostics (`advise`)**: Scans SQLite telemetry to surface spawn loops, registry spam (with top registry keys), slow DLLs, DNS stalls, kernel driver DPC/ISR spikes, frequent Task Scheduler jobs, monotonic RAM/handle leak trends, CPU thermal throttling, Event Log crashes/TDRs, I/O pressure, GPU/VRAM bloat, and crashes.
+- **Deep Process Inspection (`inspect`), Startup Audit (`startup-audit`), HTML & JSON Exports**: Inspect per-hour dynamics and top paths for any process, score Windows autostart entries by actual resource cost, export self-contained HTML5 SVG reports (`html`), or pass `--json` to `report`, `top`, `advise`, `inspect`, and `startup-audit`.
 - **Targeted Launch Tracing (`trace`)**: Measures startup timing, loaded DLL count, slowest DLL stall gap, File/Disk I/O wait, top files/registry keys, permission denials, network endpoints, and child processes (use `--include-existing` to attach to already-running instances like the main `explorer.exe` shell).
 - **A/B Optimization Diff (`diff`)**: Compare startup times and I/O wait before/after system tweaks using `--tag`.
 - **Perfetto Export (`export`)**: Exports any captured spike snapshot to Chrome Trace / Perfetto JSON (`https://ui.perfetto.dev`).
@@ -37,6 +38,10 @@ cargo build --release
 # From any normal PowerShell (no Admin needed):
 .\target\release\win-trace.exe report --hours 24
 .\target\release\win-trace.exe advise --hours 24
+.\target\release\win-trace.exe advise --hours 24 --json
+.\target\release\win-trace.exe inspect camsvc --hours 24
+.\target\release\win-trace.exe startup-audit --hours 24
+.\target\release\win-trace.exe html -o report.html --hours 24
 .\target\release\win-trace.exe top --sort cpu --hours 24
 .\target\release\win-trace.exe top --sort vram --hours 24
 .\target\release\win-trace.exe top --sort gpu --hours 24

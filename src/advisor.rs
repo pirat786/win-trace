@@ -1,14 +1,15 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use chrono::Utc;
+use serde::Serialize;
 
 use crate::db::TraceDb;
 use crate::model::TopSort;
 use crate::report::{format_bytes, format_ms};
 
 /// Severity of an automated diagnostic finding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub enum Severity {
     High,
     Medium,
@@ -26,7 +27,7 @@ impl Severity {
 }
 
 /// Actionable diagnostic item derived from collected SQLite telemetry.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AdviceItem {
     pub severity: Severity,
     pub category: String,
@@ -53,7 +54,7 @@ pub(crate) fn analyze_at(db: &TraceDb, now_ms: i64, hours: u32) -> Result<Vec<Ad
         let cmd_hint = if s.command_line.is_empty() {
             String::new()
         } else {
-            format!(" | cmd: {}", s.command_line)
+            format!(" | cmd: {}", compact_cmd(&s.command_line, 140))
         };
         let parent_label = if s.parent_name.is_empty() {
             format!("PID {}", s.parent_pid)
@@ -81,12 +82,17 @@ pub(crate) fn analyze_at(db: &TraceDb, now_ms: i64, hours: u32) -> Result<Vec<Ad
     // 2. Registry spam (>= 50_000 reg_ops) — keep all processes/noise visible
     for r in &top_io {
         if r.reg_ops >= 50_000 {
+            let keys_hint = if r.top_reg_keys.is_empty() {
+                String::new()
+            } else {
+                format!(" | Топ ключи: {}", r.top_reg_keys)
+            };
             items.push(AdviceItem {
                 severity: Severity::Medium,
                 category: "Спам реестра".to_string(),
                 title: format!("{} сделал {} обращений к реестру", r.process_name, r.reg_ops),
                 detail: format!(
-                    "Отказов прав: {}, запусков: {}, запись: {}",
+                    "Отказов прав: {}, запусков: {}, запись: {}{keys_hint}",
                     r.access_denied,
                     r.launch_count,
                     format_bytes(r.write_bytes)
@@ -134,6 +140,11 @@ pub(crate) fn analyze_at(db: &TraceDb, now_ms: i64, hours: u32) -> Result<Vec<Ad
     // 4. Heavy I/O wait (>= 5_000 ms) or Hard Page Faults (>= 500)
     for r in &top_io {
         if r.io_wait_ms >= 5_000 || r.hard_faults >= 500 {
+            let files_hint = if r.top_files.is_empty() {
+                String::new()
+            } else {
+                format!(" | Топ файлы: {}", r.top_files)
+            };
             items.push(AdviceItem {
                 severity: if r.hard_faults >= 500 || r.io_wait_ms >= 20_000 {
                     Severity::High
@@ -148,7 +159,7 @@ pub(crate) fn analyze_at(db: &TraceDb, now_ms: i64, hours: u32) -> Result<Vec<Ad
                     r.hard_faults
                 ),
                 detail: format!(
-                    "Чтение: {}, запись: {}, пик RAM: {}",
+                    "Чтение: {}, запись: {}, пик RAM: {}{files_hint}",
                     format_bytes(r.read_bytes),
                     format_bytes(r.write_bytes),
                     format_bytes(r.peak_ram_bytes)
@@ -166,10 +177,11 @@ pub(crate) fn analyze_at(db: &TraceDb, now_ms: i64, hours: u32) -> Result<Vec<Ad
     let top_dns = db.query_top_processes(since_hour, TopSort::Dns, 40)?;
     for r in &top_dns {
         if r.dns_max_ms >= 200 || r.dns_failures >= 10 {
-            let domains_hint = if r.dns_domains.is_empty() {
+            let clean_domains = dedup_csv(&r.dns_domains, 8);
+            let domains_hint = if clean_domains.is_empty() {
                 String::new()
             } else {
-                format!(" | Домены: {}", r.dns_domains)
+                format!(" | Домены: {clean_domains}")
             };
             items.push(AdviceItem {
                 severity: if r.dns_max_ms >= 1_000 {
@@ -303,6 +315,99 @@ pub(crate) fn analyze_at(db: &TraceDb, now_ms: i64, hours: u32) -> Result<Vec<Ad
         }
     }
 
+    // 11. Monotonic RAM / Handle leak trends across hours
+    for leak in db.query_leak_trends(since_hour)? {
+        let ram_delta = leak.last_ram_bytes.saturating_sub(leak.first_ram_bytes);
+        let handle_delta = leak.last_handles.saturating_sub(leak.first_handles);
+        let sev = if ram_delta >= 500 * 1024 * 1024 || handle_delta >= 2_000 {
+            Severity::High
+        } else {
+            Severity::Medium
+        };
+        items.push(AdviceItem {
+            severity: sev,
+            category: "Тренд утечки (RAM/Handles)".to_string(),
+            title: format!(
+                "{}: рост за {} ч — RAM {} -> {}, хендлы {} -> {}",
+                leak.process_name,
+                leak.hours_seen,
+                format_bytes(leak.first_ram_bytes),
+                format_bytes(leak.last_ram_bytes),
+                leak.first_handles,
+                leak.last_handles
+            ),
+            detail: format!("Прирост RAM: +{}, прирост хендлов: +{handle_delta}", format_bytes(ram_delta)),
+            action: "Устойчивый рост памяти/хендлов между часами — проверьте утечку и перезапустите процесс.".to_string(),
+        });
+    }
+
+    // 12. CPU thermal / throttling pressure
+    let health = db.query_system_health(since_ms, 2_000)?;
+    if !health.is_empty() {
+        let hot_samples = health.iter().filter(|h| h.max_temp_c_x10 >= 850).count();
+        let throttled_samples = health
+            .iter()
+            .filter(|h| h.cpu_perf_pct_x10 > 0 && h.cpu_perf_pct_x10 <= 600)
+            .count();
+        if hot_samples > 0 || throttled_samples >= 2 {
+            let peak_temp = health.iter().map(|h| h.max_temp_c_x10).max().unwrap_or(0);
+            let min_perf = health
+                .iter()
+                .filter(|h| h.cpu_perf_pct_x10 > 0)
+                .map(|h| h.cpu_perf_pct_x10)
+                .min()
+                .unwrap_or(0);
+            let sev = if peak_temp >= 920 || (min_perf > 0 && min_perf <= 450) {
+                Severity::High
+            } else {
+                Severity::Medium
+            };
+            items.push(AdviceItem {
+                severity: sev,
+                category: "Троттлинг / Температура CPU".to_string(),
+                title: format!(
+                    "Зафиксирован перегрев или сброс частот: макс {:.1}°C, мин CPU Perf {:.1}%",
+                    peak_temp as f64 / 10.0,
+                    min_perf as f64 / 10.0
+                ),
+                detail: format!("Горячих сэмплов (>=85°C): {hot_samples}, троттлинг (<=60%): {throttled_samples}"),
+                action: "Проверьте охлаждение, вентиляцию, профиль питания Windows или фоновую нагрузку CPU.".to_string(),
+            });
+        }
+    }
+
+    // 13. Critical Windows Event Log errors
+    let sys_events = db.query_system_events(since_ms, 50)?;
+    if !sys_events.is_empty() {
+        let mut grouped: HashMap<(String, u32), (u64, u8, String)> = HashMap::new();
+        for ev in sys_events {
+            let entry = grouped
+                .entry((ev.provider, ev.event_id))
+                .or_insert((0, ev.level, ev.summary));
+            entry.0 += 1;
+            entry.1 = entry.1.min(ev.level);
+        }
+        for ((provider, event_id), (cnt, level, sample)) in grouped {
+            let critical = level <= 1
+                || provider.contains("WHEA")
+                || provider.contains("Kernel-Power")
+                || provider == "Display";
+            items.push(AdviceItem {
+                severity: if critical { Severity::High } else { Severity::Medium },
+                category: "Windows Event Log".to_string(),
+                title: format!("{provider} (ID {event_id}) — событий: {cnt}"),
+                detail: compact_cmd(&sample, 160),
+                action: if provider.contains("Display") {
+                    "Сбой/сброс видеодрайвера (TDR) — обновите драйвер GPU или проверьте перегрев/разгон.".to_string()
+                } else if provider.contains("WHEA") {
+                    "Аппаратная ошибка WHEA (CPU/RAM/PCIe/NVMe) — проверьте стабильность, питание и температуры.".to_string()
+                } else {
+                    "Проверьте журнал событий Windows (eventvwr.msc) на причину падения приложения/питания.".to_string()
+                },
+            });
+        }
+    }
+
     items.sort_by(|a, b| a.severity.cmp(&b.severity));
     Ok(items)
 }
@@ -339,6 +444,34 @@ fn dll_advice_hint(dll: &str) -> &'static str {
         "Задержка сетевой/TLS/DNS-инициализации при старте (часто апдейтеры и телеметрия)."
     } else {
         "Проверьте, не является ли эта DLL сторонним Shell-расширением или плагином автозапуска."
+    }
+}
+
+pub(crate) fn compact_cmd(cmd: &str, max_chars: usize) -> String {
+    let collapsed = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        collapsed
+    } else {
+        let mut out: String = collapsed.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+pub(crate) fn dedup_csv(csv: &str, max_items: usize) -> String {
+    let mut seen = HashSet::new();
+    let mut unique = Vec::new();
+    for part in csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if seen.insert(part.to_ascii_lowercase()) {
+            unique.push(part);
+        }
+    }
+    if unique.len() <= max_items {
+        unique.join(", ")
+    } else {
+        let extra = unique.len() - max_items;
+        let head = unique[..max_items].join(", ");
+        format!("{head} (+{extra})")
     }
 }
 
@@ -443,9 +576,12 @@ mod tests {
             peak_gpu_pct_x10: 0,
             peak_vram_bytes: 0,
             wakeups: 0,
+            top_files: String::new(),
+            top_reg_keys: String::new(),
         }];
 
-        db.flush_batch(&launches, &hourly, &[], &[], &[]).unwrap();
+        db.flush_batch(&launches, &hourly, &[], &[], &[], &[])
+            .unwrap();
 
         let advice = analyze_at(&db, now_ms, 24).unwrap();
         assert!(advice
@@ -491,6 +627,8 @@ mod tests {
             peak_gpu_pct_x10: 920,
             peak_vram_bytes: 3 * 1024 * 1024 * 1024,
             wakeups: 5,
+            top_files: String::new(),
+            top_reg_keys: String::new(),
         }];
         let drivers = vec![DriverLatencyStat {
             bucket_hour,
@@ -508,7 +646,8 @@ mod tests {
             last_run_ms: now_ms - 10_000,
         }];
 
-        db.flush_batch(&[], &hourly, &[], &drivers, &tasks).unwrap();
+        db.flush_batch(&[], &hourly, &[], &drivers, &tasks, &[])
+            .unwrap();
 
         let advice = analyze_at(&db, now_ms, 24).unwrap();
         assert!(advice
@@ -516,5 +655,82 @@ mod tests {
             .any(|a| a.severity == Severity::High && a.title.contains("nvlddmkm.sys")));
         assert!(advice.iter().any(|a| a.title.contains(r"\Demo\Frequent")));
         assert!(advice.iter().any(|a| a.title.contains("render.exe")));
+    }
+
+    #[test]
+    fn detects_leak_trends_thermal_throttle_and_eventlog_plus_formatting() {
+        use crate::model::{SystemEventRow, SystemHealthSample};
+
+        assert_eq!(compact_cmd("a\r\n  b\t c", 20), "a b c");
+        assert_eq!(
+            dedup_csv("dns.msftncsi.com, dns.msftncsi.com, example.com", 5),
+            "dns.msftncsi.com, example.com"
+        );
+
+        let mut db = TraceDb::open_in_memory().unwrap();
+        let now_ms = 1_700_000_000_000i64;
+        let base_h = now_ms / 3_600_000 - 3;
+
+        let make_stat = |h: i64, ram_mb: u64| HourlyProcessStat {
+            bucket_hour: h,
+            process_name: "memhog.exe".to_string(),
+            launch_count: 1,
+            read_bytes: 0,
+            write_bytes: 0,
+            io_ops: 0,
+            io_wait_ms: 0,
+            dll_loads: 0,
+            reg_ops: 0,
+            net_bytes: 0,
+            access_denied: 0,
+            hard_faults: 0,
+            dns_queries: 0,
+            dns_failures: 0,
+            dns_max_ms: 0,
+            dns_domains: String::new(),
+            cpu_ms: 0,
+            peak_ram_bytes: ram_mb * 1024 * 1024,
+            max_handles: 300,
+            max_threads: 4,
+            crash_count: 0,
+            peak_gpu_pct_x10: 0,
+            peak_vram_bytes: 0,
+            wakeups: 0,
+            top_files: String::new(),
+            top_reg_keys: String::new(),
+        };
+        let hourly = vec![
+            make_stat(base_h, 150),
+            make_stat(base_h + 1, 350),
+            make_stat(base_h + 2, 700),
+        ];
+        let health = vec![
+            SystemHealthSample {
+                ts_ms: now_ms - 50_000,
+                cpu_perf_pct_x10: 420,
+                max_temp_c_x10: 930,
+            },
+            SystemHealthSample {
+                ts_ms: now_ms - 20_000,
+                cpu_perf_pct_x10: 500,
+                max_temp_c_x10: 910,
+            },
+        ];
+        db.flush_batch(&[], &hourly, &[], &[], &[], &health)
+            .unwrap();
+        db.flush_system_events(&[SystemEventRow {
+            ts_ms: now_ms - 10_000,
+            channel: "System".to_string(),
+            provider: "Display".to_string(),
+            event_id: 4101,
+            level: 3,
+            summary: "nvlddmkm stopped responding".to_string(),
+        }])
+        .unwrap();
+
+        let advice = analyze_at(&db, now_ms, 24).unwrap();
+        assert!(advice.iter().any(|a| a.category.contains("утечки")));
+        assert!(advice.iter().any(|a| a.category.contains("Температура")));
+        assert!(advice.iter().any(|a| a.category.contains("Event Log")));
     }
 }

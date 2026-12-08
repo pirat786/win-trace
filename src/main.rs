@@ -3,11 +3,14 @@ mod aggregator;
 mod autostart;
 mod db;
 mod etw;
+mod eventlog;
+mod html_report;
 mod menu;
 mod model;
 mod perfetto;
 mod report;
 mod sampler;
+mod startup;
 
 use std::collections::HashSet;
 use std::fs;
@@ -27,7 +30,7 @@ use crate::db::{default_db_path, TraceDb};
 use crate::etw::{is_elevated, EtwSession};
 use crate::model::{RawKernelEvent, TopSort};
 use crate::perfetto::build_perfetto_json;
-use crate::sampler::ProcessSampler;
+use crate::sampler::{ProcessSampler, SystemHealthSampler};
 
 static STOP_FLAG: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 
@@ -117,6 +120,9 @@ enum Commands {
         /// Maximum rows per section
         #[arg(long, default_value_t = 15)]
         limit: usize,
+        /// Output machine-readable JSON instead of text tables
+        #[arg(long)]
+        json: bool,
     },
     /// Show top processes by I/O wait, bytes transferred, I/O ops, or launch count
     Top {
@@ -129,6 +135,9 @@ enum Commands {
         /// Maximum rows
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
     /// List captured Flight Recorder latency spikes
     Spikes {
@@ -138,6 +147,35 @@ enum Commands {
         /// Maximum rows
         #[arg(long, default_value_t = 20)]
         limit: usize,
+    },
+    /// Inspect detailed telemetry timeline for a specific process name or substring
+    Inspect {
+        /// Process name or substring (e.g. chrome or camsvc)
+        process: String,
+        /// Lookback window in hours
+        #[arg(long, default_value_t = 24)]
+        hours: u32,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Audit Windows autostart entries and scheduled tasks alongside telemetry cost
+    StartupAudit {
+        /// Lookback window in hours
+        #[arg(long, default_value_t = 24)]
+        hours: u32,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Generate a standalone HTML5 report with SVG charts
+    Html {
+        /// Output HTML file path
+        #[arg(short, long, default_value = "win-trace-report.html")]
+        output: PathBuf,
+        /// Lookback window in hours
+        #[arg(long, default_value_t = 24)]
+        hours: u32,
     },
     /// Compare average startup and I/O wait between two `--tag` sessions
     Diff {
@@ -163,6 +201,9 @@ enum Commands {
         /// Lookback window in hours
         #[arg(long, default_value_t = 24)]
         hours: u32,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -253,7 +294,7 @@ fn run() -> Result<()> {
             duration_sec,
             tag,
         ),
-        Commands::Report { hours, limit } => {
+        Commands::Report { hours, limit, json } => {
             let db = TraceDb::open(&db_path)?;
             let since_ms = Utc::now().timestamp_millis() - (hours as i64) * 3_600_000;
             let since_hour = since_ms / 3_600_000;
@@ -263,14 +304,50 @@ fn run() -> Result<()> {
             let spikes = db.query_spikes(since_ms, limit)?;
             let drivers = db.query_top_drivers(since_hour, limit)?;
             let tasks = db.query_scheduled_tasks(since_hour, limit)?;
-            report::print_report(&overview, hours, &launches, &top, &spikes, &drivers, &tasks);
+            let health = db.query_system_health(since_ms, 2_000)?;
+            let events = db.query_system_events(since_ms, limit)?;
+            if json {
+                let payload = serde_json::json!({
+                    "hours": hours,
+                    "overview": overview,
+                    "launches": launches,
+                    "top": top,
+                    "spikes": spikes,
+                    "drivers": drivers,
+                    "tasks": tasks,
+                    "health": health,
+                    "events": events,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                report::print_report(
+                    &overview,
+                    hours,
+                    &launches,
+                    &top,
+                    &spikes,
+                    &drivers,
+                    &tasks,
+                    &health,
+                    &events,
+                );
+            }
             Ok(())
         }
-        Commands::Top { hours, sort, limit } => {
+        Commands::Top {
+            hours,
+            sort,
+            limit,
+            json,
+        } => {
             let db = TraceDb::open(&db_path)?;
             let since_hour = (Utc::now().timestamp_millis() / 3_600_000) - hours as i64;
             let rows = db.query_top_processes(since_hour, sort.into(), limit)?;
-            report::print_top(&rows, hours);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else {
+                report::print_top(&rows, hours);
+            }
             Ok(())
         }
         Commands::Spikes { hours, limit } => {
@@ -278,6 +355,57 @@ fn run() -> Result<()> {
             let since_ms = Utc::now().timestamp_millis() - (hours as i64) * 3_600_000;
             let spikes = db.query_spikes(since_ms, limit)?;
             report::print_spikes(&spikes);
+            Ok(())
+        }
+        Commands::Inspect {
+            process,
+            hours,
+            json,
+        } => {
+            let db = TraceDb::open(&db_path)?;
+            let since_ms = Utc::now().timestamp_millis() - (hours as i64) * 3_600_000;
+            let since_hour = since_ms / 3_600_000;
+            let data = db.query_process_inspect(&process, since_ms, since_hour)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                report::print_process_inspect(&data);
+            }
+            Ok(())
+        }
+        Commands::StartupAudit { hours, json } => {
+            let db = TraceDb::open(&db_path)?;
+            let items = startup::collect_startup_audit(&db, hours)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&items)?);
+            } else {
+                report::print_startup_audit(&items, hours);
+            }
+            Ok(())
+        }
+        Commands::Html { output, hours } => {
+            let db = TraceDb::open(&db_path)?;
+            let since_ms = Utc::now().timestamp_millis() - (hours as i64) * 3_600_000;
+            let since_hour = since_ms / 3_600_000;
+            let overview = db.db_overview(since_ms)?;
+            let launches = db.query_slowest_launches(since_ms, 30)?;
+            let top = db.query_top_processes(since_hour, TopSort::IoWait, 40)?;
+            let drivers = db.query_top_drivers(since_hour, 25)?;
+            let tasks = db.query_scheduled_tasks(since_hour, 25)?;
+            let health = db.query_system_health(since_ms, 2_000)?;
+            let events = db.query_system_events(since_ms, 40)?;
+            let advice = advisor::analyze(&db, hours)?;
+            let html = html_report::build_html_report(
+                &overview, hours, &launches, &top, &drivers, &tasks, &health, &events, &advice,
+            );
+            if let Some(parent) = output.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+            fs::write(&output, html)
+                .with_context(|| format!("failed to write {}", output.display()))?;
+            println!("Generated HTML report: {}", output.display());
             Ok(())
         }
         Commands::Diff { tag_a, tag_b } => {
@@ -314,10 +442,14 @@ fn run() -> Result<()> {
             );
             Ok(())
         }
-        Commands::Advise { hours } => {
+        Commands::Advise { hours, json } => {
             let db = TraceDb::open(&db_path)?;
             let items = advisor::analyze(&db, hours)?;
-            advisor::print_advice(&items, hours);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&items)?);
+            } else {
+                advisor::print_advice(&items, hours);
+            }
             Ok(())
         }
     }
@@ -386,11 +518,17 @@ pub(crate) fn cmd_daemon(
     let max_duration = duration_sec.map(Duration::from_secs);
     let flush_interval = Duration::from_secs(flush_sec.max(1));
     let sample_interval = Duration::from_secs(5);
+    let health_interval = Duration::from_secs(30);
+    let eventlog_interval = Duration::from_secs(60);
     let cap_check_interval = Duration::from_secs(60);
     let mut last_flush = Instant::now();
     let mut last_sample = Instant::now() - sample_interval;
+    let mut last_health = Instant::now() - health_interval;
+    let mut last_eventlog = Instant::now() - eventlog_interval;
+    let mut last_event_ts = Utc::now().timestamp_millis() - 3_600_000;
     let mut last_cap_check = Instant::now();
     let mut sampler = ProcessSampler::new();
+    let health_sampler = SystemHealthSampler::new();
 
     while !stop_flag.load(Ordering::SeqCst) {
         if let Some(limit) = max_duration {
@@ -422,6 +560,28 @@ pub(crate) fn cmd_daemon(
             last_sample = Instant::now();
         }
 
+        if last_health.elapsed() >= health_interval {
+            let now_us = Utc::now().timestamp_micros();
+            if let Some((cpu_perf_pct_x10, max_temp_c_x10)) = health_sampler.sample() {
+                agg.ingest(RawKernelEvent::SystemHealth {
+                    ts_us: now_us,
+                    cpu_perf_pct_x10,
+                    max_temp_c_x10,
+                });
+            }
+            last_health = Instant::now();
+        }
+
+        if last_eventlog.elapsed() >= eventlog_interval {
+            let now_ms = Utc::now().timestamp_millis();
+            let evs = eventlog::collect_recent_events(last_event_ts, 20);
+            if !evs.is_empty() {
+                let _ = db.flush_system_events(&evs);
+            }
+            last_event_ts = now_ms - 5_000;
+            last_eventlog = Instant::now();
+        }
+
         if last_flush.elapsed() >= flush_interval {
             let now_ms = Utc::now().timestamp_millis();
             let batch = agg.drain_ready(now_ms, false);
@@ -432,6 +592,7 @@ pub(crate) fn cmd_daemon(
                     &batch.spikes,
                     &batch.drivers,
                     &batch.tasks,
+                    &batch.health,
                 )?;
             }
             last_flush = Instant::now();
@@ -455,6 +616,7 @@ pub(crate) fn cmd_daemon(
         &final_batch.spikes,
         &final_batch.drivers,
         &final_batch.tasks,
+        &final_batch.health,
     )?;
     println!(
         "Daemon stopped cleanly (raw: {}, parsed: {}, dropped: {}).",
@@ -534,6 +696,7 @@ pub(crate) fn cmd_trace(
         &batch.spikes,
         &batch.drivers,
         &batch.tasks,
+        &batch.health,
     )?;
 
     println!(
@@ -607,7 +770,9 @@ fn ingest_filtered(
         | RawKernelEvent::DnsQuery { pid, .. }
         | RawKernelEvent::ProcessSample { pid, .. }
         | RawKernelEvent::PowerWake { pid, .. } => watched_pids.contains(pid),
-        RawKernelEvent::DriverLatency { .. } | RawKernelEvent::ScheduledTask { .. } => false,
+        RawKernelEvent::DriverLatency { .. }
+        | RawKernelEvent::ScheduledTask { .. }
+        | RawKernelEvent::SystemHealth { .. } => false,
     };
 
     if keep {

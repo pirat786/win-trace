@@ -1,6 +1,6 @@
 [package]
 name = "win-trace"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Windows kernel-level ETW profiler, 24/7 telemetry daemon, and CLI analyzer"
 
@@ -21,9 +21,11 @@ windows = { version = "0.58", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_Etw",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_EventLog",
     "Win32_System_Performance",
     "Win32_System_Power",
     "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
     "Win32_System_Services",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",

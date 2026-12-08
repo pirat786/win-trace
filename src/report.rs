@@ -2,7 +2,8 @@ use chrono::{DateTime, Local, TimeZone};
 
 use crate::model::{
     DbOverview, DriverLatencyStat, HourlyProcessStat, LaunchSummary, ProcessDiffRow,
-    ScheduledTaskStat, SpikeSnapshot,
+    ProcessInspect, ScheduledTaskStat, SpikeSnapshot, StartupItem, SystemEventRow,
+    SystemHealthSample,
 };
 
 /// Formats a byte count into human-readable IEC-like units.
@@ -58,6 +59,8 @@ pub fn print_report(
     spikes: &[SpikeSnapshot],
     drivers: &[DriverLatencyStat],
     tasks: &[ScheduledTaskStat],
+    health: &[SystemHealthSample],
+    events: &[SystemEventRow],
 ) {
     println!("=== win-trace report (last {hours}h) ===");
     println!(
@@ -109,6 +112,14 @@ pub fn print_report(
     if !tasks.is_empty() {
         println!();
         print_tasks(tasks, hours);
+    }
+    if !health.is_empty() {
+        println!();
+        print_system_health(health);
+    }
+    if !events.is_empty() {
+        println!();
+        print_system_events(events);
     }
 }
 
@@ -345,4 +356,137 @@ pub fn print_single_launch(l: &LaunchSummary) {
         println!("├─ Spawned child: {}", l.child_procs);
     }
     println!("└─ Total IO wait: {}", format_ms(l.total_io_wait_ms));
+}
+
+/// Prints CPU clock performance and thermal zone summary.
+pub fn print_system_health(health: &[SystemHealthSample]) {
+    if health.is_empty() {
+        return;
+    }
+    let min_perf = health.iter().map(|h| h.cpu_perf_pct_x10).min().unwrap_or(0);
+    let max_perf = health.iter().map(|h| h.cpu_perf_pct_x10).max().unwrap_or(0);
+    let avg_perf = (health.iter().map(|h| h.cpu_perf_pct_x10 as u64).sum::<u64>()
+        / health.len() as u64) as u32;
+    let max_temp = health.iter().map(|h| h.max_temp_c_x10).max().unwrap_or(0);
+    println!("--- CPU Clock & Thermal Health ({} samples) ---", health.len());
+    println!(
+        "CPU Perf: min {:.1}%, avg {:.1}%, max {:.1}% | Max Thermal Zone: {:.1} C",
+        min_perf as f64 / 10.0,
+        avg_perf as f64 / 10.0,
+        max_perf as f64 / 10.0,
+        max_temp as f64 / 10.0
+    );
+}
+
+/// Prints captured critical/error Windows Event Log records.
+pub fn print_system_events(events: &[SystemEventRow]) {
+    println!("--- Windows Event Log Errors ---");
+    for e in events {
+        println!(
+            "{:<14} {:<11} {:<24} ID:{:<5} {}",
+            format_ts_ms(e.ts_ms),
+            truncate(&e.channel, 11),
+            truncate(&e.provider, 24),
+            e.event_id,
+            truncate(&e.summary, 90)
+        );
+    }
+}
+
+/// Prints a deep per-process timeline and breakdown (`win-trace inspect`).
+pub fn print_process_inspect(data: &ProcessInspect) {
+    println!(
+        "=== win-trace inspect: '{}' (last {}h) ===",
+        data.process_name, data.hours
+    );
+    if data.hourly.is_empty() && data.recent_launches.is_empty() && data.recent_spikes.is_empty() {
+        println!("(no recorded activity matching '{}')", data.process_name);
+        return;
+    }
+
+    if !data.hourly.is_empty() {
+        println!(
+            "\n{:<22} {:<14} {:>6} {:>8} {:>8} {:>8} {:>7} {:>7} {:>8} {:>6}",
+            "Process", "Hour", "Launch", "Read", "Write", "Wait", "CPU", "PeakRAM", "RegOps", "Fault"
+        );
+        for h in &data.hourly {
+            println!(
+                "{:<22} {:<14} {:>6} {:>8} {:>8} {:>8} {:>7} {:>7} {:>8} {:>6}",
+                truncate(&h.process_name, 22),
+                format_ts_ms(h.bucket_hour * 3_600_000),
+                h.launch_count,
+                format_bytes(h.read_bytes),
+                format_bytes(h.write_bytes),
+                format_ms(h.io_wait_ms),
+                format_ms(h.cpu_ms as i64),
+                format_bytes(h.peak_ram_bytes),
+                h.reg_ops,
+                h.hard_faults
+            );
+            if !h.top_reg_keys.is_empty() {
+                println!("   Top reg  : {}", h.top_reg_keys);
+            }
+            if !h.top_files.is_empty() {
+                println!("   Top files: {}", h.top_files);
+            }
+            if !h.dns_domains.is_empty() {
+                println!("   DNS      : {}", h.dns_domains);
+            }
+        }
+    }
+
+    if !data.recent_launches.is_empty() {
+        println!("\n--- Recent Launches ---");
+        for l in &data.recent_launches {
+            println!(
+                "{} PID:{} startup={} DLLs={} IOwait={} reg={} | {}",
+                format_ts_ms(l.started_at_ms),
+                l.pid,
+                format_ms(l.startup_window_ms),
+                l.dll_count,
+                format_ms(l.total_io_wait_ms),
+                l.reg_ops,
+                truncate(&l.command_line, 90)
+            );
+        }
+    }
+
+    if !data.recent_spikes.is_empty() {
+        println!("\n--- Recent Spikes ---");
+        for s in &data.recent_spikes {
+            println!(
+                "#{} {} [{}] {} — {}",
+                s.id,
+                format_ts_ms(s.detected_at_ms),
+                s.kind,
+                format_ms(s.severity_ms),
+                s.summary
+            );
+        }
+    }
+}
+
+/// Prints Windows autostart entries joined with observed telemetry cost (`win-trace startup-audit`).
+pub fn print_startup_audit(items: &[StartupItem], hours: u32) {
+    println!("=== win-trace startup-audit (telemetry cost last {hours}h) ===");
+    if items.is_empty() {
+        println!("(no startup entries found)");
+        return;
+    }
+    println!(
+        "{:<14} {:<26} {:<20} {:>6} {:>9} {:>9} {:>9}",
+        "Source", "Name", "Exe", "Runs", "CPU", "Disk IO", "RegOps"
+    );
+    for it in items {
+        println!(
+            "{:<14} {:<26} {:<20} {:>6} {:>9} {:>9} {:>9}",
+            truncate(&it.source, 14),
+            truncate(&it.name, 26),
+            truncate(&it.exe_name, 20),
+            it.launch_count,
+            format_ms(it.total_cpu_ms as i64),
+            format_bytes(it.total_io_bytes),
+            it.total_reg_ops
+        );
+    }
 }

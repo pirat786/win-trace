@@ -401,6 +401,131 @@ pub(crate) fn parse_pdh_gpu_pid(instance_name: &str) -> Option<u32> {
     pid_part.parse::<u32>().ok()
 }
 
+/// Converts a PDH Thermal Zone Kelvin reading into tenths of degrees Celsius.
+pub(crate) fn kelvin_to_celsius_x10(kelvin: f64) -> Option<u32> {
+    if !(200.0..=450.0).contains(&kelvin) {
+        return None;
+    }
+    let c = (kelvin - 273.15).max(0.0);
+    Some((c * 10.0).round() as u32)
+}
+
+/// Periodic PDH sampler for CPU performance (% nominal clock) and thermal zone temperature.
+pub struct SystemHealthSampler {
+    query: isize,
+    perf_counter: isize,
+    temp_counter: isize,
+}
+
+impl SystemHealthSampler {
+    pub fn new() -> Self {
+        let mut query = 0isize;
+        let open_err = unsafe { PdhOpenQueryW(PCWSTR::null(), 0, &mut query) };
+        if open_err != 0 || query == 0 {
+            return Self {
+                query: 0,
+                perf_counter: 0,
+                temp_counter: 0,
+            };
+        }
+
+        let perf_path: Vec<u16> = r"\Processor Information(*)\% Processor Performance"
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let temp_path: Vec<u16> = r"\Thermal Zone Information(*)\Temperature"
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+
+        let mut perf_counter = 0isize;
+        let mut temp_counter = 0isize;
+        let _ = unsafe {
+            PdhAddEnglishCounterW(query, PCWSTR(perf_path.as_ptr()), 0, &mut perf_counter)
+        };
+        let _ = unsafe {
+            PdhAddEnglishCounterW(query, PCWSTR(temp_path.as_ptr()), 0, &mut temp_counter)
+        };
+        let _ = unsafe { PdhCollectQueryData(query) };
+
+        Self {
+            query,
+            perf_counter,
+            temp_counter,
+        }
+    }
+
+    /// Samples `(cpu_perf_pct_x10, max_temp_c_x10)`.
+    pub fn sample(&self) -> Option<(u32, u32)> {
+        if self.query == 0 || unsafe { PdhCollectQueryData(self.query) } != 0 {
+            return None;
+        }
+
+        let mut cpu_perf_x10 = 0u32;
+        if self.perf_counter != 0 {
+            for (inst, val) in read_pdh_double_array(self.perf_counter) {
+                if inst.eq_ignore_ascii_case("_Total") {
+                    cpu_perf_x10 = (val.clamp(0.0, 500.0) * 10.0).round() as u32;
+                    break;
+                }
+            }
+        }
+
+        let mut max_temp_x10 = 0u32;
+        if self.temp_counter != 0 {
+            for (_, val) in read_pdh_double_array(self.temp_counter) {
+                if let Some(c_x10) = kelvin_to_celsius_x10(val) {
+                    max_temp_x10 = max_temp_x10.max(c_x10);
+                }
+            }
+        }
+
+        if cpu_perf_x10 == 0 && max_temp_x10 == 0 {
+            None
+        } else {
+            Some((cpu_perf_x10, max_temp_x10))
+        }
+    }
+}
+
+impl Drop for SystemHealthSampler {
+    fn drop(&mut self) {
+        if self.query != 0 {
+            let _ = unsafe { PdhCloseQuery(self.query) };
+        }
+    }
+}
+
+/// Returns the PID of another running `win-trace.exe` instance if found.
+pub fn detect_running_daemon_pid() -> Option<u32> {
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.ok()?;
+    let my_pid = std::process::id();
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+
+    let mut found = None;
+    if unsafe { Process32FirstW(snap, &mut entry) }.is_ok() {
+        loop {
+            if entry.th32ProcessID != 0 && entry.th32ProcessID != my_pid {
+                let exe = utf16_array_to_string(&entry.szExeFile);
+                if exe.eq_ignore_ascii_case("win-trace.exe")
+                    || exe.eq_ignore_ascii_case("win-trace.old.exe")
+                {
+                    found = Some(entry.th32ProcessID);
+                    break;
+                }
+            }
+            if unsafe { Process32NextW(snap, &mut entry) }.is_err() {
+                break;
+            }
+        }
+    }
+    let _ = unsafe { CloseHandle(snap) };
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -416,6 +541,13 @@ mod tests {
             Some(9528)
         );
         assert_eq!(parse_pdh_gpu_pid("total"), None);
+    }
+
+    #[test]
+    fn converts_kelvin_to_celsius_safely() {
+        assert_eq!(kelvin_to_celsius_x10(325.15), Some(520));
+        assert_eq!(kelvin_to_celsius_x10(0.0), None);
+        assert_eq!(kelvin_to_celsius_x10(999.0), None);
     }
 
     #[test]

@@ -7,7 +7,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::model::{
     DbOverview, DriverLatencyStat, HourlyProcessStat, LaunchSummary, ProcessDiffRow,
-    ScheduledTaskStat, SpawnStormRow, SpikeSnapshot, TopSort,
+    ProcessInspect, ScheduledTaskStat, SpawnStormRow, SpikeSnapshot, SystemEventRow,
+    SystemHealthSample, TopSort, TrendLeakRow,
 };
 
 const SCHEMA_SQL: &str = r#"
@@ -72,6 +73,8 @@ CREATE TABLE IF NOT EXISTS hourly_stats (
     peak_gpu_pct_x10 INTEGER NOT NULL DEFAULT 0,
     peak_vram_bytes INTEGER NOT NULL DEFAULT 0,
     wakeups INTEGER NOT NULL DEFAULT 0,
+    top_files TEXT NOT NULL DEFAULT '',
+    top_reg_keys TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (bucket_hour, process_name)
 );
 
@@ -93,6 +96,24 @@ CREATE TABLE IF NOT EXISTS scheduled_tasks (
     last_run_ms INTEGER NOT NULL,
     PRIMARY KEY (bucket_hour, task_name, action_name)
 );
+
+CREATE TABLE IF NOT EXISTS system_health (
+    ts_ms INTEGER PRIMARY KEY,
+    cpu_perf_pct_x10 INTEGER NOT NULL,
+    max_temp_c_x10 INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS system_events (
+    ts_ms INTEGER NOT NULL,
+    channel TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    event_id INTEGER NOT NULL,
+    level INTEGER NOT NULL,
+    summary TEXT NOT NULL,
+    PRIMARY KEY (ts_ms, channel, provider, event_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_system_events_ts ON system_events(ts_ms);
 
 CREATE TABLE IF NOT EXISTS spikes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -199,6 +220,8 @@ impl TraceDb {
         ensure_column(conn, "hourly_stats", "peak_gpu_pct_x10", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(conn, "hourly_stats", "peak_vram_bytes", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(conn, "hourly_stats", "wakeups", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(conn, "hourly_stats", "top_files", "TEXT NOT NULL DEFAULT ''")?;
+        ensure_column(conn, "hourly_stats", "top_reg_keys", "TEXT NOT NULL DEFAULT ''")?;
 
         Ok(())
     }
@@ -207,7 +230,7 @@ impl TraceDb {
         &self.path
     }
 
-    /// Writes a batch of launches, hourly rollups, spike snapshots, driver latency, and task stats in a single transaction.
+    /// Writes a batch of launches, hourly rollups, spike snapshots, driver latency, task stats, and health samples in a single transaction.
     pub fn flush_batch(
         &mut self,
         launches: &[LaunchSummary],
@@ -215,12 +238,14 @@ impl TraceDb {
         spikes: &[SpikeSnapshot],
         drivers: &[DriverLatencyStat],
         tasks: &[ScheduledTaskStat],
+        health: &[SystemHealthSample],
     ) -> Result<()> {
         if launches.is_empty()
             && hourly.is_empty()
             && spikes.is_empty()
             && drivers.is_empty()
             && tasks.is_empty()
+            && health.is_empty()
         {
             return Ok(());
         }
@@ -284,8 +309,8 @@ impl TraceDb {
                     reg_ops, net_bytes, access_denied, hard_faults,
                     dns_queries, dns_failures, dns_max_ms, dns_domains, cpu_ms,
                     peak_ram_bytes, max_handles, max_threads, crash_count,
-                    peak_gpu_pct_x10, peak_vram_bytes, wakeups
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
+                    peak_gpu_pct_x10, peak_vram_bytes, wakeups, top_files, top_reg_keys
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)
                 ON CONFLICT(bucket_hour, process_name) DO UPDATE SET
                     launch_count = hourly_stats.launch_count + excluded.launch_count,
                     read_bytes = hourly_stats.read_bytes + excluded.read_bytes,
@@ -314,7 +339,15 @@ impl TraceDb {
                     crash_count = hourly_stats.crash_count + excluded.crash_count,
                     peak_gpu_pct_x10 = MAX(hourly_stats.peak_gpu_pct_x10, excluded.peak_gpu_pct_x10),
                     peak_vram_bytes = MAX(hourly_stats.peak_vram_bytes, excluded.peak_vram_bytes),
-                    wakeups = hourly_stats.wakeups + excluded.wakeups",
+                    wakeups = hourly_stats.wakeups + excluded.wakeups,
+                    top_files = CASE
+                        WHEN excluded.top_files != '' THEN excluded.top_files
+                        ELSE hourly_stats.top_files
+                    END,
+                    top_reg_keys = CASE
+                        WHEN excluded.top_reg_keys != '' THEN excluded.top_reg_keys
+                        ELSE hourly_stats.top_reg_keys
+                    END",
             )?;
             for item in hourly {
                 stmt.execute(params![
@@ -342,6 +375,8 @@ impl TraceDb {
                     item.peak_gpu_pct_x10 as i64,
                     item.peak_vram_bytes as i64,
                     item.wakeups as i64,
+                    item.top_files,
+                    item.top_reg_keys,
                 ])?;
             }
         }
@@ -407,6 +442,47 @@ impl TraceDb {
             }
         }
 
+        if !health.is_empty() {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO system_health (ts_ms, cpu_perf_pct_x10, max_temp_c_x10)
+                 VALUES (?1, ?2, ?3)",
+            )?;
+            for item in health {
+                stmt.execute(params![
+                    item.ts_ms,
+                    item.cpu_perf_pct_x10 as i64,
+                    item.max_temp_c_x10 as i64,
+                ])?;
+            }
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Inserts collected Windows Event Log entries deduplicated by timestamp/channel/provider/id.
+    pub fn flush_system_events(&mut self, events: &[SystemEventRow]) -> Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO system_events (
+                    ts_ms, channel, provider, event_id, level, summary
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for ev in events {
+                stmt.execute(params![
+                    ev.ts_ms,
+                    ev.channel,
+                    ev.provider,
+                    ev.event_id as i64,
+                    ev.level as i64,
+                    ev.summary,
+                ])?;
+            }
+        }
         tx.commit()?;
         Ok(())
     }
@@ -441,6 +517,12 @@ impl TraceDb {
         deleted += self
             .conn
             .execute("DELETE FROM scheduled_tasks WHERE bucket_hour < ?1", params![cutoff_hour])?;
+        deleted += self
+            .conn
+            .execute("DELETE FROM system_health WHERE ts_ms < ?1", params![cutoff_ms])?;
+        deleted += self
+            .conn
+            .execute("DELETE FROM system_events WHERE ts_ms < ?1", params![cutoff_ms])?;
         Ok(deleted)
     }
 
@@ -549,7 +631,9 @@ impl TraceDb {
                 SUM(crash_count) AS total_crashes,
                 MAX(peak_gpu_pct_x10) AS peak_gpu_x10,
                 MAX(peak_vram_bytes) AS peak_vram,
-                SUM(wakeups) AS total_wakeups
+                SUM(wakeups) AS total_wakeups,
+                MAX(top_files) AS top_files_sample,
+                MAX(top_reg_keys) AS top_reg_sample
              FROM hourly_stats
              WHERE bucket_hour >= ?1
              GROUP BY process_name
@@ -584,6 +668,8 @@ impl TraceDb {
                 peak_gpu_pct_x10: row.get::<_, i64>(21)? as u32,
                 peak_vram_bytes: row.get::<_, i64>(22)? as u64,
                 wakeups: row.get::<_, i64>(23)? as u64,
+                top_files: row.get(24)?,
+                top_reg_keys: row.get(25)?,
             })
         })?;
 
@@ -651,6 +737,276 @@ impl TraceDb {
                 action_name: row.get(2)?,
                 run_count: row.get::<_, i64>(3)? as u64,
                 last_run_ms: row.get(4)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    /// Queries per-hour rollup rows, recent launches, and recent spikes matching `name_query`.
+    pub fn query_process_inspect(
+        &self,
+        name_query: &str,
+        since_ms: i64,
+        since_hour: i64,
+    ) -> Result<ProcessInspect> {
+        let mut h_stmt = self.conn.prepare(
+            "SELECT
+                bucket_hour, process_name, launch_count, read_bytes, write_bytes, io_ops,
+                io_wait_ms, dll_loads, reg_ops, net_bytes, access_denied, hard_faults,
+                dns_queries, dns_failures, dns_max_ms, dns_domains, cpu_ms,
+                peak_ram_bytes, max_handles, max_threads, crash_count,
+                peak_gpu_pct_x10, peak_vram_bytes, wakeups, top_files, top_reg_keys
+             FROM hourly_stats
+             WHERE bucket_hour >= ?1 AND INSTR(LOWER(process_name), LOWER(?2)) > 0
+             ORDER BY bucket_hour ASC",
+        )?;
+        let hourly = h_stmt
+            .query_map(params![since_hour, name_query], |row| {
+                Ok(HourlyProcessStat {
+                    bucket_hour: row.get(0)?,
+                    process_name: row.get(1)?,
+                    launch_count: row.get::<_, i64>(2)? as u64,
+                    read_bytes: row.get::<_, i64>(3)? as u64,
+                    write_bytes: row.get::<_, i64>(4)? as u64,
+                    io_ops: row.get::<_, i64>(5)? as u64,
+                    io_wait_ms: row.get(6)?,
+                    dll_loads: row.get::<_, i64>(7)? as u64,
+                    reg_ops: row.get::<_, i64>(8)? as u64,
+                    net_bytes: row.get::<_, i64>(9)? as u64,
+                    access_denied: row.get::<_, i64>(10)? as u64,
+                    hard_faults: row.get::<_, i64>(11)? as u64,
+                    dns_queries: row.get::<_, i64>(12)? as u64,
+                    dns_failures: row.get::<_, i64>(13)? as u64,
+                    dns_max_ms: row.get(14)?,
+                    dns_domains: row.get(15)?,
+                    cpu_ms: row.get::<_, i64>(16)? as u64,
+                    peak_ram_bytes: row.get::<_, i64>(17)? as u64,
+                    max_handles: row.get::<_, i64>(18)? as u32,
+                    max_threads: row.get::<_, i64>(19)? as u32,
+                    crash_count: row.get::<_, i64>(20)? as u64,
+                    peak_gpu_pct_x10: row.get::<_, i64>(21)? as u32,
+                    peak_vram_bytes: row.get::<_, i64>(22)? as u64,
+                    wakeups: row.get::<_, i64>(23)? as u64,
+                    top_files: row.get(24)?,
+                    top_reg_keys: row.get(25)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut l_stmt = self.conn.prepare(
+            "SELECT id, session_tag, pid, parent_pid, parent_name, process_name, command_line,
+                    started_at_ms, startup_window_ms, dll_count, slowest_dll,
+                    slowest_dll_gap_ms, io_read_bytes, io_write_bytes, io_ops,
+                    total_io_wait_ms, exit_at_ms, reg_ops, access_denied,
+                    net_bytes, net_hosts, top_files, top_reg_keys, child_procs,
+                    exit_status, hard_faults, dns_queries, dns_max_ms, dns_domains
+             FROM launches
+             WHERE started_at_ms >= ?1 AND INSTR(LOWER(process_name), LOWER(?2)) > 0
+             ORDER BY started_at_ms DESC
+             LIMIT 15",
+        )?;
+        let recent_launches = l_stmt
+            .query_map(params![since_ms, name_query], |row| {
+                Ok(LaunchSummary {
+                    id: row.get(0)?,
+                    session_tag: row.get(1)?,
+                    pid: row.get::<_, i64>(2)? as u32,
+                    parent_pid: row.get::<_, i64>(3)? as u32,
+                    parent_name: row.get(4)?,
+                    process_name: row.get(5)?,
+                    command_line: row.get(6)?,
+                    started_at_ms: row.get(7)?,
+                    startup_window_ms: row.get(8)?,
+                    dll_count: row.get::<_, i64>(9)? as u32,
+                    slowest_dll: row.get(10)?,
+                    slowest_dll_gap_ms: row.get(11)?,
+                    io_read_bytes: row.get::<_, i64>(12)? as u64,
+                    io_write_bytes: row.get::<_, i64>(13)? as u64,
+                    io_ops: row.get::<_, i64>(14)? as u64,
+                    total_io_wait_ms: row.get(15)?,
+                    exit_at_ms: row.get(16)?,
+                    reg_ops: row.get::<_, i64>(17)? as u64,
+                    access_denied: row.get::<_, i64>(18)? as u32,
+                    net_bytes: row.get::<_, i64>(19)? as u64,
+                    net_hosts: row.get(20)?,
+                    top_files: row.get(21)?,
+                    top_reg_keys: row.get(22)?,
+                    child_procs: row.get(23)?,
+                    exit_status: row.get(24)?,
+                    hard_faults: row.get::<_, i64>(25)? as u64,
+                    dns_queries: row.get::<_, i64>(26)? as u32,
+                    dns_max_ms: row.get(27)?,
+                    dns_domains: row.get(28)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut s_stmt = self.conn.prepare(
+            "SELECT id, detected_at_ms, kind, pid, process_name, severity_ms, summary, events_json
+             FROM spikes
+             WHERE detected_at_ms >= ?1 AND INSTR(LOWER(process_name), LOWER(?2)) > 0
+             ORDER BY detected_at_ms DESC
+             LIMIT 15",
+        )?;
+        let recent_spikes = s_stmt
+            .query_map(params![since_ms, name_query], |row| {
+                Ok(SpikeSnapshot {
+                    id: row.get(0)?,
+                    detected_at_ms: row.get(1)?,
+                    kind: row.get(2)?,
+                    pid: row.get::<_, i64>(3)? as u32,
+                    process_name: row.get(4)?,
+                    severity_ms: row.get(5)?,
+                    summary: row.get(6)?,
+                    events_json: row.get(7)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let hours = ((Utc::now().timestamp_millis() - since_ms).max(0) / 3_600_000) as u32;
+        Ok(ProcessInspect {
+            process_name: name_query.to_string(),
+            hours: hours.max(1),
+            hourly,
+            recent_launches,
+            recent_spikes,
+        })
+    }
+
+    /// Detects processes whose peak RAM or handles grew substantially between their earliest and latest hour.
+    pub fn query_leak_trends(&self, since_hour: i64) -> Result<Vec<TrendLeakRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT process_name, peak_ram_bytes, max_handles
+             FROM hourly_stats
+             WHERE bucket_hour >= ?1 AND (peak_ram_bytes > 0 OR max_handles > 0)
+             ORDER BY process_name ASC, bucket_hour ASC",
+        )?;
+
+        struct Acc {
+            hours_seen: u32,
+            first_ram: u64,
+            last_ram: u64,
+            first_handles: u32,
+            last_handles: u32,
+        }
+
+        let mut current_name: Option<String> = None;
+        let mut current: Option<Acc> = None;
+        let mut out = Vec::new();
+
+        let flush_acc = |name: String, acc: Acc, out: &mut Vec<TrendLeakRow>| {
+            if acc.hours_seen < 3 {
+                return;
+            }
+            let ram_grew = acc.first_ram > 0
+                && acc.last_ram >= acc.first_ram.saturating_mul(3) / 2
+                && acc.last_ram.saturating_sub(acc.first_ram) >= 100 * 1024 * 1024;
+            let handles_grew = acc.first_handles > 0
+                && acc.last_handles >= acc.first_handles.saturating_mul(3) / 2
+                && acc.last_handles.saturating_sub(acc.first_handles) >= 500;
+            if ram_grew || handles_grew {
+                out.push(TrendLeakRow {
+                    process_name: name,
+                    hours_seen: acc.hours_seen,
+                    first_ram_bytes: acc.first_ram,
+                    last_ram_bytes: acc.last_ram,
+                    first_handles: acc.first_handles,
+                    last_handles: acc.last_handles,
+                });
+            }
+        };
+
+        let mut rows = stmt.query(params![since_hour])?;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(0)?;
+            let ram = row.get::<_, i64>(1)? as u64;
+            let handles = row.get::<_, i64>(2)? as u32;
+            if current_name.as_deref() != Some(&name) {
+                if let (Some(prev_name), Some(prev_acc)) = (current_name.take(), current.take()) {
+                    flush_acc(prev_name, prev_acc, &mut out);
+                }
+                current_name = Some(name);
+                current = Some(Acc {
+                    hours_seen: 1,
+                    first_ram: ram,
+                    last_ram: ram,
+                    first_handles: handles,
+                    last_handles: handles,
+                });
+            } else if let Some(acc) = current.as_mut() {
+                acc.hours_seen += 1;
+                if ram > 0 {
+                    if acc.first_ram == 0 {
+                        acc.first_ram = ram;
+                    }
+                    acc.last_ram = ram;
+                }
+                if handles > 0 {
+                    if acc.first_handles == 0 {
+                        acc.first_handles = handles;
+                    }
+                    acc.last_handles = handles;
+                }
+            }
+        }
+        if let (Some(prev_name), Some(prev_acc)) = (current_name, current) {
+            flush_acc(prev_name, prev_acc, &mut out);
+        }
+
+        out.sort_by(|a, b| {
+            let da = a.last_ram_bytes.saturating_sub(a.first_ram_bytes);
+            let db = b.last_ram_bytes.saturating_sub(b.first_ram_bytes);
+            db.cmp(&da)
+        });
+        Ok(out)
+    }
+
+    /// Queries periodic CPU clock performance & thermal zone samples since `since_ms`.
+    pub fn query_system_health(
+        &self,
+        since_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<SystemHealthSample>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT ts_ms, cpu_perf_pct_x10, max_temp_c_x10
+             FROM system_health
+             WHERE ts_ms >= ?1
+             ORDER BY ts_ms DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![since_ms, limit as i64], |row| {
+            Ok(SystemHealthSample {
+                ts_ms: row.get(0)?,
+                cpu_perf_pct_x10: row.get::<_, i64>(1)? as u32,
+                max_temp_c_x10: row.get::<_, i64>(2)? as u32,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    /// Queries captured Windows Event Log errors since `since_ms`, newest first.
+    pub fn query_system_events(
+        &self,
+        since_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<SystemEventRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT ts_ms, channel, provider, event_id, level, summary
+             FROM system_events
+             WHERE ts_ms >= ?1
+             ORDER BY ts_ms DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![since_ms, limit as i64], |row| {
+            Ok(SystemEventRow {
+                ts_ms: row.get(0)?,
+                channel: row.get(1)?,
+                provider: row.get(2)?,
+                event_id: row.get::<_, i64>(3)? as u32,
+                level: row.get::<_, i64>(4)? as u8,
+                summary: row.get(5)?,
             })
         })?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
@@ -969,6 +1325,8 @@ mod tests {
             peak_gpu_pct_x10: 250,
             peak_vram_bytes: 512 * 1024 * 1024,
             wakeups: 7,
+            top_files: "desktop.ini (3)".to_string(),
+            top_reg_keys: r"HKLM\...\Policies (5)".to_string(),
         }];
         let spikes = vec![SpikeSnapshot {
             id: 0,
@@ -995,11 +1353,25 @@ mod tests {
             run_count: 3,
             last_run_ms: 15_000,
         }];
+        let health = vec![SystemHealthSample {
+            ts_ms: 12_000,
+            cpu_perf_pct_x10: 980,
+            max_temp_c_x10: 610,
+        }];
 
-        db.flush_batch(&launches, &hourly, &spikes, &drivers, &tasks)
+        db.flush_batch(&launches, &hourly, &spikes, &drivers, &tasks, &health)
             .unwrap();
-        db.flush_batch(&[], &hourly, &[], &drivers, &tasks)
+        db.flush_batch(&[], &hourly, &[], &drivers, &tasks, &[])
             .unwrap();
+        db.flush_system_events(&[SystemEventRow {
+            ts_ms: 12_500,
+            channel: "Application".to_string(),
+            provider: "Application Error".to_string(),
+            event_id: 1000,
+            level: 2,
+            summary: "AppName=demo.exe".to_string(),
+        }])
+        .unwrap();
 
         let top = db.query_top_processes(0, TopSort::RegOps, 10).unwrap();
         assert_eq!(top.len(), 1);
@@ -1030,6 +1402,18 @@ mod tests {
         assert_eq!(top_tasks.len(), 1);
         assert_eq!(top_tasks[0].run_count, 6);
         assert_eq!(top_tasks[0].action_name, "pwsh.exe");
+
+        let health_rows = db.query_system_health(0, 10).unwrap();
+        assert_eq!(health_rows.len(), 1);
+        assert_eq!(health_rows[0].max_temp_c_x10, 610);
+
+        let ev_rows = db.query_system_events(0, 10).unwrap();
+        assert_eq!(ev_rows.len(), 1);
+        assert_eq!(ev_rows[0].event_id, 1000);
+
+        let inspected = db.query_process_inspect("explorer", 0, 0).unwrap();
+        assert_eq!(inspected.hourly.len(), 1);
+        assert_eq!(inspected.recent_launches.len(), 1);
 
         let slowest = db.query_slowest_launches(0, 5).unwrap();
         assert_eq!(slowest.len(), 2);
@@ -1114,7 +1498,7 @@ mod tests {
             sample_launch(Some("before"), "explorer.exe", 10_005_000, 300),
             sample_launch(Some("after"), "explorer.exe", 20_000_000, 200),
         ];
-        db.flush_batch(&batch, &[], &[], &[], &[]).unwrap();
+        db.flush_batch(&batch, &[], &[], &[], &[], &[]).unwrap();
 
         let diff = db.query_diff("before", "after").unwrap();
         assert_eq!(diff.len(), 1);
@@ -1151,7 +1535,7 @@ mod tests {
                 events_json: big_payload.clone(),
             });
         }
-        db.flush_batch(&launches, &[], &spikes, &[], &[]).unwrap();
+        db.flush_batch(&launches, &[], &spikes, &[], &[], &[]).unwrap();
 
         let deleted = db.enforce_size_limit(10_240).unwrap();
         assert!(deleted >= 4);
@@ -1160,6 +1544,52 @@ mod tests {
 
         drop(db);
         let _ = fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn leak_trends_detects_monotonic_ram_and_handle_growth() {
+        let mut db = TraceDb::open_in_memory().unwrap();
+        let make_row = |hour: i64, ram_mb: u64, handles: u32| HourlyProcessStat {
+            bucket_hour: hour,
+            process_name: "leaky.exe".to_string(),
+            launch_count: 0,
+            read_bytes: 0,
+            write_bytes: 0,
+            io_ops: 0,
+            io_wait_ms: 0,
+            dll_loads: 0,
+            reg_ops: 0,
+            net_bytes: 0,
+            access_denied: 0,
+            hard_faults: 0,
+            dns_queries: 0,
+            dns_failures: 0,
+            dns_max_ms: 0,
+            dns_domains: String::new(),
+            cpu_ms: 0,
+            peak_ram_bytes: ram_mb * 1024 * 1024,
+            max_handles: handles,
+            max_threads: 10,
+            crash_count: 0,
+            peak_gpu_pct_x10: 0,
+            peak_vram_bytes: 0,
+            wakeups: 0,
+            top_files: String::new(),
+            top_reg_keys: String::new(),
+        };
+        let rows = vec![
+            make_row(100, 120, 400),
+            make_row(101, 220, 750),
+            make_row(102, 340, 1250),
+        ];
+        db.flush_batch(&[], &rows, &[], &[], &[], &[]).unwrap();
+
+        let leaks = db.query_leak_trends(99).unwrap();
+        assert_eq!(leaks.len(), 1);
+        assert_eq!(leaks[0].process_name, "leaky.exe");
+        assert_eq!(leaks[0].hours_seen, 3);
+        assert_eq!(leaks[0].first_ram_bytes, 120 * 1024 * 1024);
+        assert_eq!(leaks[0].last_ram_bytes, 340 * 1024 * 1024);
     }
 
     fn tempfile_path(name: &str) -> PathBuf {

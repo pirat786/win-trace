@@ -11,10 +11,12 @@ use crate::advisor;
 use crate::autostart;
 use crate::db::TraceDb;
 use crate::etw;
+use crate::html_report;
 use crate::model::TopSort;
 use crate::perfetto::build_perfetto_json;
 use crate::report;
 use crate::sampler;
+use crate::startup;
 use crate::{cmd_daemon, cmd_trace};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -35,6 +37,11 @@ pub fn run_interactive_menu(db_path: &Path) -> Result<()> {
         println!("====================================================");
         println!("База данных : {}", db_path.display());
         println!("Статус      : Администратор (ETW доступен)");
+        let daemon_status = match sampler::detect_running_daemon_pid() {
+            Some(pid) => format!("Запущен (PID {pid})"),
+            None => "Остановлен".to_string(),
+        };
+        println!("Демон       : {daemon_status}");
         println!(
             "Питание     : {}",
             sampler::read_power_summary().unwrap_or_else(|| "н/д".to_string())
@@ -50,10 +57,13 @@ pub fn run_interactive_menu(db_path: &Path) -> Result<()> {
         println!("  8) Показать пойманные фризы (spikes)");
         println!("  9) Остановить фоновый сборщик и убрать автозапуск");
         println!(" 10) Авто-диагноз проблем и советы (advise)");
+        println!(" 11) Детали по процессу (inspect)");
+        println!(" 12) Аудит автозагрузки (startup-audit)");
+        println!(" 13) Сгенерировать HTML-отчёт (report.html)");
         println!("  0) Выход");
         println!();
 
-        let choice = prompt_line("Выберите пункт [0-10]: ")?;
+        let choice = prompt_line("Выберите пункт [0-13]: ")?;
         match choice.as_str() {
             "0" => {
                 println!("Выход.");
@@ -105,9 +115,24 @@ pub fn run_interactive_menu(db_path: &Path) -> Result<()> {
                     eprintln!("Ошибка анализа: {err:#}");
                 }
             }
+            "11" => {
+                if let Err(err) = show_inspect_prompt(db_path) {
+                    eprintln!("Ошибка inspect: {err:#}");
+                }
+            }
+            "12" => {
+                if let Err(err) = show_startup_audit(db_path) {
+                    eprintln!("Ошибка аудита автозагрузки: {err:#}");
+                }
+            }
+            "13" => {
+                if let Err(err) = export_html_prompt(db_path) {
+                    eprintln!("Ошибка генерации HTML: {err:#}");
+                }
+            }
             "" => continue,
             _ => {
-                println!("Неизвестный пункт: '{choice}'. Введите цифру от 0 до 10.");
+                println!("Неизвестный пункт: '{choice}'. Введите цифру от 0 до 13.");
                 continue;
             }
         }
@@ -168,7 +193,19 @@ fn show_report_24h(db_path: &Path) -> Result<()> {
     let spikes = db.query_spikes(since_ms, 15)?;
     let drivers = db.query_top_drivers(since_hour, 10)?;
     let tasks = db.query_scheduled_tasks(since_hour, 10)?;
-    report::print_report(&overview, hours, &launches, &top, &spikes, &drivers, &tasks);
+    let health = db.query_system_health(since_ms, 2_000)?;
+    let events = db.query_system_events(since_ms, 20)?;
+    report::print_report(
+        &overview,
+        hours,
+        &launches,
+        &top,
+        &spikes,
+        &drivers,
+        &tasks,
+        &health,
+        &events,
+    );
     Ok(())
 }
 
@@ -176,6 +213,53 @@ fn show_advice_24h(db_path: &Path) -> Result<()> {
     let db = TraceDb::open(db_path)?;
     let items = advisor::analyze(&db, 24)?;
     advisor::print_advice(&items, 24);
+    Ok(())
+}
+
+fn show_inspect_prompt(db_path: &Path) -> Result<()> {
+    let name = prompt_line("Имя процесса (или его часть, например camsvc или chrome): ")?;
+    if name.is_empty() {
+        return Ok(());
+    }
+    let db = TraceDb::open(db_path)?;
+    let since_ms = Utc::now().timestamp_millis() - 24 * 3_600_000;
+    let since_hour = since_ms / 3_600_000;
+    let data = db.query_process_inspect(&name, since_ms, since_hour)?;
+    report::print_process_inspect(&data);
+    Ok(())
+}
+
+fn show_startup_audit(db_path: &Path) -> Result<()> {
+    let db = TraceDb::open(db_path)?;
+    let items = startup::collect_startup_audit(&db, 24)?;
+    report::print_startup_audit(&items, 24);
+    Ok(())
+}
+
+fn export_html_prompt(db_path: &Path) -> Result<()> {
+    let raw = prompt_line("Путь к HTML-файлу [win-trace-report.html]: ")?;
+    let out_path = if raw.is_empty() {
+        "win-trace-report.html".to_string()
+    } else {
+        raw
+    };
+    let db = TraceDb::open(db_path)?;
+    let hours = 24u32;
+    let since_ms = Utc::now().timestamp_millis() - (hours as i64) * 3_600_000;
+    let since_hour = since_ms / 3_600_000;
+    let overview = db.db_overview(since_ms)?;
+    let launches = db.query_slowest_launches(since_ms, 25)?;
+    let top = db.query_top_processes(since_hour, TopSort::IoWait, 30)?;
+    let drivers = db.query_top_drivers(since_hour, 20)?;
+    let tasks = db.query_scheduled_tasks(since_hour, 20)?;
+    let health = db.query_system_health(since_ms, 2_000)?;
+    let events = db.query_system_events(since_ms, 30)?;
+    let advice = advisor::analyze(&db, hours)?;
+    let html = html_report::build_html_report(
+        &overview, hours, &launches, &top, &drivers, &tasks, &health, &events, &advice,
+    );
+    fs::write(&out_path, html).with_context(|| format!("не удалось записать {out_path}"))?;
+    println!("HTML-отчёт сохранён: {out_path}");
     Ok(())
 }
 

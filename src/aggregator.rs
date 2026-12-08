@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::model::{
     CompactEvent, DriverLatencyStat, FileIoOp, HourlyProcessStat, LaunchSummary, RawKernelEvent,
-    ScheduledTaskStat, SpikeSnapshot,
+    ScheduledTaskStat, SpikeSnapshot, SystemHealthSample,
 };
 
 const SPIKE_COOLDOWN_MS: i64 = 15_000;
@@ -41,6 +41,7 @@ pub struct FlushBatch {
     pub spikes: Vec<SpikeSnapshot>,
     pub drivers: Vec<DriverLatencyStat>,
     pub tasks: Vec<ScheduledTaskStat>,
+    pub health: Vec<SystemHealthSample>,
 }
 
 impl FlushBatch {
@@ -50,6 +51,7 @@ impl FlushBatch {
             && self.spikes.is_empty()
             && self.drivers.is_empty()
             && self.tasks.is_empty()
+            && self.health.is_empty()
     }
 }
 
@@ -223,8 +225,11 @@ pub struct Aggregator {
     active_processes: HashMap<u32, ActiveProcess>,
     hourly_stats: HashMap<(i64, String), HourlyProcessStat>,
     hourly_dns_domains: HashMap<(i64, String), HashSet<String>>,
+    hourly_top_files: HashMap<(i64, String), HashMap<String, u64>>,
+    hourly_top_reg_keys: HashMap<(i64, String), HashMap<String, u64>>,
     driver_latency: HashMap<(i64, String, String), DriverLatencyStat>,
     scheduled_tasks: HashMap<(i64, String, String), ScheduledTaskStat>,
+    pending_health: Vec<SystemHealthSample>,
     flight_recorder: VecDeque<CompactEvent>,
     pending_spikes: Vec<SpikeSnapshot>,
     last_spike_at_ms: HashMap<(u32, String), i64>,
@@ -238,8 +243,11 @@ impl Aggregator {
             active_processes: HashMap::new(),
             hourly_stats: HashMap::new(),
             hourly_dns_domains: HashMap::new(),
+            hourly_top_files: HashMap::new(),
+            hourly_top_reg_keys: HashMap::new(),
             driver_latency: HashMap::new(),
             scheduled_tasks: HashMap::new(),
+            pending_health: Vec::new(),
             flight_recorder: VecDeque::with_capacity(1024),
             pending_spikes: Vec::new(),
             last_spike_at_ms: HashMap::new(),
@@ -431,6 +439,17 @@ impl Aggregator {
                 if denied {
                     entry.access_denied += 1;
                 }
+                if !path.is_empty() {
+                    let bucket_hour = ts_us / 3_600_000_000;
+                    let key_name = compact_file_path(&path);
+                    let map = self
+                        .hourly_top_files
+                        .entry((bucket_hour, proc_name.clone()))
+                        .or_default();
+                    if map.contains_key(&key_name) || map.len() < 64 {
+                        *map.entry(key_name).or_insert(0) += 1;
+                    }
+                }
 
                 let window_us = (self.config.startup_window_ms as i64) * 1_000;
                 if let Some(active) = self.active_processes.get_mut(&pid) {
@@ -545,6 +564,17 @@ impl Aggregator {
                 entry.reg_ops += 1;
                 if denied {
                     entry.access_denied += 1;
+                }
+                if !key_name.is_empty() {
+                    let bucket_hour = ts_us / 3_600_000_000;
+                    let short_key = short_reg_key(&key_name);
+                    let map = self
+                        .hourly_top_reg_keys
+                        .entry((bucket_hour, proc_name.clone()))
+                        .or_default();
+                    if map.contains_key(&short_key) || map.len() < 64 {
+                        *map.entry(short_key).or_insert(0) += 1;
+                    }
                 }
 
                 if denied {
@@ -791,6 +821,17 @@ impl Aggregator {
                 let entry = self.hourly_entry(ts_us, &proc_name);
                 entry.wakeups += 1;
             }
+            RawKernelEvent::SystemHealth {
+                ts_us,
+                cpu_perf_pct_x10,
+                max_temp_c_x10,
+            } => {
+                self.pending_health.push(SystemHealthSample {
+                    ts_ms: ts_us / 1_000,
+                    cpu_perf_pct_x10,
+                    max_temp_c_x10,
+                });
+            }
         }
     }
 
@@ -852,14 +893,23 @@ impl Aggregator {
         }
 
         let mut domain_map = std::mem::take(&mut self.hourly_dns_domains);
+        let mut files_map = std::mem::take(&mut self.hourly_top_files);
+        let mut reg_map = std::mem::take(&mut self.hourly_top_reg_keys);
         let hourly: Vec<HourlyProcessStat> = self
             .hourly_stats
             .drain()
             .map(|((bucket_hour, proc_name), mut stat)| {
-                if let Some(domains) = domain_map.remove(&(bucket_hour, proc_name)) {
+                let key = (bucket_hour, proc_name);
+                if let Some(domains) = domain_map.remove(&key) {
                     let mut list: Vec<&str> = domains.iter().map(String::as_str).collect();
                     list.sort_unstable();
                     stat.dns_domains = list.join(", ");
+                }
+                if let Some(files) = files_map.remove(&key) {
+                    stat.top_files = format_top_u64(&files, 3);
+                }
+                if let Some(regs) = reg_map.remove(&key) {
+                    stat.top_reg_keys = format_top_u64(&regs, 3);
                 }
                 stat
             })
@@ -869,6 +919,7 @@ impl Aggregator {
             self.driver_latency.drain().map(|(_, v)| v).collect();
         let tasks: Vec<ScheduledTaskStat> =
             self.scheduled_tasks.drain().map(|(_, v)| v).collect();
+        let health = std::mem::take(&mut self.pending_health);
 
         FlushBatch {
             launches,
@@ -876,6 +927,7 @@ impl Aggregator {
             spikes,
             drivers,
             tasks,
+            health,
         }
     }
 
@@ -925,6 +977,8 @@ impl Aggregator {
             peak_gpu_pct_x10: 0,
             peak_vram_bytes: 0,
             wakeups: 0,
+            top_files: String::new(),
+            top_reg_keys: String::new(),
         })
     }
 
@@ -1010,10 +1064,21 @@ impl Aggregator {
 }
 
 fn format_top_counts(map: &HashMap<String, u32>, limit: usize) -> String {
-    if map.is_empty() {
+    format_top_pairs(map.iter().map(|(k, &v)| (k.as_str(), v as u64)), limit)
+}
+
+fn format_top_u64(map: &HashMap<String, u64>, limit: usize) -> String {
+    format_top_pairs(map.iter().map(|(k, &v)| (k.as_str(), v)), limit)
+}
+
+fn format_top_pairs<'a>(
+    pairs_iter: impl Iterator<Item = (&'a str, u64)>,
+    limit: usize,
+) -> String {
+    let mut pairs: Vec<(&str, u64)> = pairs_iter.collect();
+    if pairs.is_empty() {
         return String::new();
     }
-    let mut pairs: Vec<(&str, u32)> = map.iter().map(|(k, &v)| (k.as_str(), v)).collect();
     pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
     pairs
         .into_iter()
@@ -1021,6 +1086,16 @@ fn format_top_counts(map: &HashMap<String, u32>, limit: usize) -> String {
         .map(|(k, v)| format!("{k} ({v})"))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+fn compact_file_path(path: &str) -> String {
+    let trimmed = path.trim_end_matches(['\\', '/']);
+    let parts: Vec<&str> = trimmed.split(['\\', '/']).filter(|s| !s.is_empty()).collect();
+    if parts.len() <= 2 {
+        trimmed.to_string()
+    } else {
+        format!(r"{}\{}", parts[parts.len() - 2], parts[parts.len() - 1])
+    }
 }
 
 fn short_reg_key(raw: &str) -> String {
@@ -1448,5 +1523,51 @@ mod tests {
         assert_eq!(batch.tasks.len(), 1);
         assert_eq!(batch.tasks[0].task_name, r"\Microsoft\Windows\Update\Run");
         assert_eq!(batch.tasks[0].run_count, 1);
+    }
+
+    #[test]
+    fn hourly_top_paths_and_system_health_are_recorded() {
+        let mut agg = Aggregator::new(AggregatorConfig::default());
+        let t0 = 1_700_000_000_000_000i64;
+
+        agg.ingest(RawKernelEvent::ProcessRundown {
+            pid: 888,
+            image_name: "svchost.exe [camsvc]".to_string(),
+        });
+        for _ in 0..4 {
+            agg.ingest(RawKernelEvent::Registry {
+                ts_us: t0,
+                pid: 888,
+                opcode: 10,
+                status: 0,
+                key_name: r"\REGISTRY\MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone".to_string(),
+            });
+        }
+        agg.ingest(RawKernelEvent::FileIo {
+            ts_us: t0 + 1000,
+            dur_us: 200,
+            pid: 888,
+            op: FileIoOp::Read,
+            bytes: 4096,
+            nt_status: 0,
+            path: r"C:\Windows\System32\config\SOFTWARE".to_string(),
+        });
+        agg.ingest(RawKernelEvent::SystemHealth {
+            ts_us: t0 + 5000,
+            cpu_perf_pct_x10: 1120,
+            max_temp_c_x10: 645,
+        });
+
+        let batch = agg.drain_ready((t0 / 1_000) + 1_000, true);
+        let stat = batch
+            .hourly
+            .iter()
+            .find(|h| h.process_name == "svchost.exe [camsvc]")
+            .unwrap();
+        assert!(stat.top_reg_keys.contains("ConsentStore\\microphone (4)"));
+        assert!(stat.top_files.contains("config\\SOFTWARE (1)"));
+        assert_eq!(batch.health.len(), 1);
+        assert_eq!(batch.health[0].cpu_perf_pct_x10, 1120);
+        assert_eq!(batch.health[0].max_temp_c_x10, 645);
     }
 }
